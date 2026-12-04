@@ -1090,6 +1090,13 @@ cudaError_t launch(const apxinf_norm_spec_t& spec,
                          APXINF_NORM_STATISTIC_LAYER,
                          APXINF_NORM_AFFINE_WEIGHT,
                          APXINF_NORM_GATE_NONE)) {
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      if (rows == 1458 && cols == 1152 && bias == nullptr) {
+        kernels::residual_layer_norm_1152_bf16<<<rows, 256, 0, stream>>>(
+            input, residual, weight, norm_bias, hidden, normalized, bindings.eps);
+        return cudaGetLastError();
+      }
+    }
     kernels::bias_residual_layer_norm<T><<<rows, kThreads, 0, stream>>>(
         input, bias, residual, weight, norm_bias, hidden, normalized, rows,
         cols, bindings.eps);
@@ -1153,5 +1160,15 @@ extern "C" cudaError_t apxinf_indexed_context_rms(
       static_cast<const BF*>(key), static_cast<const BF*>(value),
       static_cast<const int32_t*>(rows), static_cast<BF*>(key_out),
       static_cast<BF*>(value_out), tokens, eps, head_eps);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t apxinf_norm_staged_rms_rope_128(
+    const void* input, const void* weight, const void* cos, const void* sin,
+    void* output, int rows, float eps, cudaStream_t stream) {
+  apxinf::norm::kernels::staged_rms_rope_128<8><<<(rows - 1) / 64 + 1, 256, 0, stream>>>(
+      static_cast<const __nv_bfloat16*>(input), static_cast<const __nv_bfloat16*>(weight),
+      static_cast<__nv_bfloat16*>(output), rows, eps,
+      static_cast<const __nv_bfloat16*>(cos), static_cast<const __nv_bfloat16*>(sin));
   return cudaGetLastError();
 }

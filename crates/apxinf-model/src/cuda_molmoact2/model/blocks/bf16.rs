@@ -21,6 +21,7 @@ use crate::cuda_molmoact2::backend::ops::{
     attention::{GroupedBf16Prefill, ShortCrossAttention}, norm::{indexed_context_rms, supports_indexed_context},
     concat_rows, elementwise_activation, elementwise_add, elementwise_mul, embedding_gather, gemm, gemm_bias,
     gemm::PlanarSwiGlu,
+    norm::{fused_add_norm, Affine, BiasOrder, FusedAddNormArgs, NormKind, NormNumerics},
     pointwise::silu_mul, AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
 };
 use crate::cuda_molmoact2::backend::{
@@ -995,6 +996,16 @@ impl Bf16Blocks {
 
     /// Per-head Q/K norm followed by RoPE, preserving the official BF16 roundings.
     fn qk_norm_rope(&self, x: &Tensor, w: &Tensor, which: Qk, prep: &Prepared) -> Result<Tensor> {
+        if self.ctx.caps().sm == 110 && self.cfg.text.head_dim == 128 {
+            let ops = &prep.qk[which as usize];
+            let flat = x.reshape(dims(&[prep.tokens * ops.heads, 128]))?;
+            let out = self.bf(flat.shape().dims())?;
+            if crate::cuda_molmoact2::backend::ops::rope::staged_rms_rope_128(
+                &self.ctx, &flat, w, &ops.cos, &ops.sin, self.cfg.text.eps, &out,
+            )? {
+                return out.reshape(x.shape().clone());
+            }
+        }
         let n = self.qk_norm(x, w, which, prep)?;
         self.qk_rope(&n, which, prep)
     }
@@ -1069,6 +1080,26 @@ impl Bf16Blocks {
         Ok(patches)
     }
 
+    fn vision_residual_norm(&self, residual: &Tensor, delta: &Tensor, norm: &LayerNorm, eps: f32) -> Result<(Tensor, Tensor)> {
+        let hidden = self.bf(residual.shape().dims())?;
+        let normalized = self.bf(residual.shape().dims())?;
+        fused_add_norm(&self.ctx, FusedAddNormArgs {
+            input: delta,
+            bias: None,
+            residual,
+            gate: None,
+            hidden: &hidden,
+            normalized: Some(&normalized),
+            kind: NormKind::Layer,
+            affine: Affine::Weight { weight: &norm.weight, bias: Some(&norm.bias), offset: false },
+            quantized: None,
+            numerics: NormNumerics::Flexible,
+            bias_order: BiasOrder::SingleRound,
+            eps,
+        })?;
+        Ok((hidden, normalized))
+    }
+
     /// Returns the two selected ViT block outputs `[views * patches, hidden]` in concatenation order.
     fn vision(&self, rgb: &CudaBuffer) -> Result<Vec<Tensor>> {
         let patches = self.patchify(rgb)?;
@@ -1087,8 +1118,13 @@ impl Bf16Blocks {
             gather(&self.ctx, g)?;
         }
         let mut selected: Vec<Option<Tensor>> = vec![None; self.cfg.adapter.vit_layers.len()];
+        let fuse_residuals = self.ctx.caps().sm == 110 && (rows, v.hidden) == (1458, 1152);
+        let mut next_attention_input = None;
         for (i, blk) in w.vit.iter().enumerate() {
-            let n1 = self.layer_norm(&x, &blk.attention_norm, v.eps)?;
+            let n1 = match next_attention_input.take() {
+                Some(input) => input,
+                None => self.layer_norm(&x, &blk.attention_norm, v.eps)?,
+            };
             let a = match &blk.qkv {
                 VitQkv::Packed(qkv) => {
                     let attention = w.vit_packed_attention.as_ref().ok_or_else(|| {
@@ -1107,8 +1143,13 @@ impl Bf16Blocks {
                 }
             };
             let o = self.linear(&a.reshape(dims(&[rows, v.hidden]))?, &blk.wo)?;
-            let x1 = self.add(&x, &o)?;
-            let n2 = self.layer_norm(&x1, &blk.ffn_norm, v.eps)?;
+            let (x1, n2) = if fuse_residuals {
+                self.vision_residual_norm(&x, &o, &blk.ffn_norm, v.eps)?
+            } else {
+                let residual = self.add(&x, &o)?;
+                let normalized = self.layer_norm(&residual, &blk.ffn_norm, v.eps)?;
+                (residual, normalized)
+            };
             let h = if let Some(up_gelu) = &w.vit_up_gelu {
                 let bias = blk.w1.bias.as_ref().ok_or_else(|| {
                     Error::Other("MolmoAct2 ViT: missing FFN-up bias".into())
@@ -1119,7 +1160,13 @@ impl Bf16Blocks {
                 self.activate(&h, ElementwiseActivation::GeluTanh)?
             };
             let m = self.linear(&h, &blk.w2)?;
-            x = self.add(&x1, &m)?;
+            if let Some(next) = w.vit.get(i + 1).filter(|_| fuse_residuals) {
+                let (residual, normalized) = self.vision_residual_norm(&x1, &m, &next.attention_norm, v.eps)?;
+                x = residual;
+                next_attention_input = Some(normalized);
+            } else {
+                x = self.add(&x1, &m)?;
+            }
             for (slot, &layer) in self.cfg.adapter.vit_layers.iter().enumerate() {
                 if layer == i {
                     selected[slot] = Some(x.clone());
