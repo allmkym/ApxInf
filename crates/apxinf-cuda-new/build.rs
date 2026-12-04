@@ -614,6 +614,7 @@ fn main() {
             "planar_swiglu_pair_sm110.cu",
             "planar_swiglu_down_sm110.cu",
             "planar_swiglu_unpack.cu",
+            "rounded_bias_gelu_sm110.cu",
         ]
         .map(|source| native.join("kernels/gemm").join(source))
     });

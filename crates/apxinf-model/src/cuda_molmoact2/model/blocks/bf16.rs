@@ -966,8 +966,15 @@ impl Bf16Blocks {
             let o = self.linear(&a.reshape(dims(&[rows, v.hidden]))?, &blk.wo)?;
             let x1 = self.add(&x, &o)?;
             let n2 = self.layer_norm(&x1, &blk.ffn_norm, v.eps)?;
-            let h = self.linear(&n2, &blk.w1)?;
-            let h = self.activate(&h, ElementwiseActivation::GeluTanh)?;
+            let h = if let Some(up_gelu) = &w.vit_up_gelu {
+                let bias = blk.w1.bias.as_ref().ok_or_else(|| {
+                    Error::Other("MolmoAct2 ViT: missing FFN-up bias".into())
+                })?;
+                up_gelu.run(&self.ctx, &n2, &blk.w1.weight, bias)?
+            } else {
+                let h = self.linear(&n2, &blk.w1)?;
+                self.activate(&h, ElementwiseActivation::GeluTanh)?
+            };
             let m = self.linear(&h, &blk.w2)?;
             x = self.add(&x1, &m)?;
             for (slot, &layer) in self.cfg.adapter.vit_layers.iter().enumerate() {

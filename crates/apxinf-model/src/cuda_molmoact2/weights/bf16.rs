@@ -11,7 +11,7 @@ use crate::cuda_molmoact2::backend::{
         gemm::{
             packed_qkv::PackedQkv,
             packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights},
-            PlanarSwiGlu, PlanarSwiGluWeights,
+            PlanarSwiGlu, PlanarSwiGluWeights, RoundedBiasGelu,
         },
     },
     CudaContext,
@@ -132,6 +132,7 @@ pub(in crate::cuda_molmoact2) struct Bf16Weights {
     pub positional_embedding: Tensor,
     pub vit: Vec<VitBlock>,
     pub vit_packed_attention: Option<PackedBf16Attention72>,
+    pub vit_up_gelu: Option<RoundedBiasGelu>,
     pub pooling: Pooling,
     pub projector: Projector,
     /// `[vocab + additional, hidden]`.
@@ -359,6 +360,11 @@ impl Bf16Weights {
         } else {
             None
         };
+        let vit_up_gelu = if (cfg.patch_side(), v.hidden, v.intermediate) == (27, 1152, 4304) {
+            RoundedBiasGelu::try_new(ctx)?
+        } else {
+            None
+        };
         let pack = WeightPacking {
             vit_qkv: vit_packed_attention.is_some(),
             expert_mlp: packed_mlp.is_some(),
@@ -451,6 +457,9 @@ impl Bf16Weights {
         }
         if pack.vit_qkv {
             eprintln!("MolmoAct2 packed Vision QKV blocks: {}/{}", vit.len(), v.executed_layers);
+        }
+        if vit_up_gelu.is_some() {
+            eprintln!("MolmoAct2 rounded Vision FFN-up GELU blocks: {}/{}", vit.len(), v.executed_layers);
         }
         let pool_in = v.hidden * a.vit_layers.len();
         let pooling = Pooling {
@@ -553,6 +562,7 @@ impl Bf16Weights {
             positional_embedding,
             vit,
             vit_packed_attention,
+            vit_up_gelu,
             pooling,
             projector,
             wte,

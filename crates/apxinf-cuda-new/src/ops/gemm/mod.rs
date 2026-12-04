@@ -15,6 +15,8 @@ mod packed_bf16_layout;
 pub mod packed_qkv;
 pub mod packed_swiglu;
 mod planar_swiglu;
+mod rounded_bias_gelu;
+pub use rounded_bias_gelu::RoundedBiasGelu;
 mod weight;
 pub use planar_swiglu::{PlanarSwiGlu, PlanarSwiGluWeights};
 pub use weight::{OutputMajorSlot, RepackedWeight};
