@@ -18,9 +18,17 @@ extern "C" cudaError_t apxinf_packed_swiglu_m10_k768_n3072_sm110(
         {input, gate_up, lut}, gate_bias, up_bias, product, nullptr, nullptr);
     auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
-    packed_swiglu_down::down_codec<<<dim3(24, 3), 64, 0, stream>>>(
-        {product, down}, partial);
-    status = cudaGetLastError();
+    cudaLaunchAttribute dependency{};
+    dependency.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    dependency.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(24, 3);
+    config.blockDim = dim3(64);
+    config.stream = stream;
+    config.attrs = &dependency;
+    config.numAttrs = 1;
+    status = cudaLaunchKernelEx(&config, packed_swiglu_down::down_codec,
+        packed_swiglu_down::Plan{product, down}, partial);
     if (status != cudaSuccess) return status;
     using namespace packed_swiglu_down;
     finish_down_modulated<<<kResidualRows, kResidualThreads, 0, stream>>>(

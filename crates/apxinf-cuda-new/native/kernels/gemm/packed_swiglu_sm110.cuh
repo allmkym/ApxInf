@@ -1,7 +1,7 @@
 #pragma once
 
 // Bit-preserving BF16 packed gate/up and split down, derived from the
-// R229 and R220 kernels. Launches use ordinary stream completion edges.
+// R229 and R220 kernels. Down can predecode weights before gate/up completes.
 // M10 N3072 K768; immutable B is stored in the actual warp-MMA lane order.
 // Ten actual X rows and two compressed 12 KiB slots visit shared; decoded B stays in registers. Gate/up each retain a single ordered FP32 accumulator.
 #include <cuda_runtime.h>
@@ -131,6 +131,8 @@ __global__ __launch_bounds__(32*W) void gate_up_codec(Plan p,const BF* gb,const 
             if(!t)issue(stage[group&1],first+(group+2)*SlotWords,bar+group+2);
         }
     }
+    // Down may start predecoding its weights while this epilogue writes the product.
+    cudaTriggerProgrammaticLaunchCompletion();
     const int n=blockIdx.x*(8*W)+w*8+(lane&3)*2;
     // Four consecutive lanes own the four adjacent pairs of one N8 row.
     unsigned bg,bu;
@@ -226,7 +228,8 @@ __global__ __launch_bounds__(32*W) void down_codec(Plan p,float* partial){
     // Both math warps now own group zero in registers. Recycle its shared slot for group two.
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); __syncthreads();
     if(!t)issue(stage[0],first+2*SlotWords,bar+2);
-    // The preceding gate/up kernel completed before this launch.
+    // Packed B is immutable. Wait for gate/up before the first product load.
+    cudaGridDependencySynchronize();
     if(!t){
         constexpr unsigned bytes=M*K*sizeof(BF);const BF* source=p.x+blockIdx.y*(M*K);
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _,[%0],%1;" :: "r"(sm(&xb)),"r"(bytes):"memory");
