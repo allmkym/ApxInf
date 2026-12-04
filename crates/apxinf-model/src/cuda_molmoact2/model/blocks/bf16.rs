@@ -450,9 +450,20 @@ mod expert {
             // MLP: down(silu(gate(h)) * up(h)).
             let n = self.expert_rms(&x2, EXPERT_NORM_EPS)?;
             let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 2, cache)?, &self.stage_rows(&m.shift, step, 2, cache)?)?;
-            let gate = self.linear(&h, &blk.gate)?;
-            let up = self.linear(&h, &blk.up)?;
-            let mlp = self.linear(&silu_mul(&self.ctx, &gate, &up)?, &blk.down)?;
+            use crate::cuda_molmoact2::weights::ExpertMlp;
+            let mlp = match &blk.mlp {
+                ExpertMlp::Dense { gate, up, down } => {
+                    let gate = self.linear(&h, gate)?;
+                    let up = self.linear(&h, up)?;
+                    self.linear(&silu_mul(&self.ctx, &gate, &up)?, down)?
+                }
+                ExpertMlp::Packed { weights, bias: [gate, up, down] } => {
+                    let op = self.weights.expert.packed_mlp.as_ref().ok_or_else(|| {
+                        Error::Other("packed Expert weights are missing their activation table".into())
+                    })?;
+                    op.run(&self.ctx, &h, weights, [gate, up, down])?
+                }
+            };
             self.gated_residual(&x2, &mlp, &self.residual_style(m, step, 2)?)
         }
 

@@ -456,7 +456,11 @@ mod tests {
             let dir = PathBuf::from(std::env::var("APXINF_MOLMOACT2_TEST_CHECKPOINT").expect("APXINF_MOLMOACT2_TEST_CHECKPOINT"));
             let cfg = MolmoAct2Config::from_file(&dir.join("config.json"))?;
             let ctx = Rc::new(CudaContext::new_with_autotune(0, false).map_err(Error::Cuda)?);
-            let weights = Rc::new(Bf16Weights::load(&dir, &cfg, 0)?);
+            let weights = Rc::new(Bf16Weights::load(&dir, &cfg, &ctx)?);
+            let packed = weights.expert.blocks.iter().filter(|block| {
+                matches!(&block.mlp, crate::cuda_molmoact2::weights::ExpertMlp::Packed { .. })
+            }).count();
+            eprintln!("MolmoAct2 packed Expert FFN blocks: {packed}/{}", cfg.expert.layers);
             let gemm = GemmPolicy { online_tune: false, ..Default::default() };
             let attention = AttentionPolicy { online_tune: false, ..Default::default() };
             // The `Eager` policy: `infer` is prepared eager. Graph plans are built explicitly with `prepare_for`.

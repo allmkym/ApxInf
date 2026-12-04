@@ -6,6 +6,7 @@
 //!   order to the `(c, dy, dx)` order of the existing GPU patchify kernel (pure K permutation);
 //! * the two embedding tables are concatenated into one `[vocab + additional, hidden]` table.
 use super::host::{self, Collected};
+use crate::cuda_molmoact2::backend::{ops::gemm::packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights}, CudaContext};
 use crate::cuda_molmoact2::config::MolmoAct2Config;
 use apxinf_core::{DType, Error, Result, Tensor};
 use std::{collections::BTreeMap, path::Path};
@@ -70,11 +71,14 @@ pub(in crate::cuda_molmoact2) struct ExpertBlock {
     pub self_out: Linear,
     pub cross_q: Linear,
     pub cross_out: Linear,
-    pub gate: Linear,
-    pub up: Linear,
-    pub down: Linear,
+    pub mlp: ExpertMlp,
     /// `[hidden, 9 * hidden]`: (shift, scale, gate) for the self, cross and MLP sub-layers.
     pub modulation: Linear,
+}
+
+pub(in crate::cuda_molmoact2) enum ExpertMlp {
+    Dense { gate: Linear, up: Linear, down: Linear },
+    Packed { weights: PackedSwiGluWeights, bias: [Tensor; 3] },
 }
 
 /// Action expert. Its RMS norms are non-affine (no checkpoint tensors); `context_k` / `context_v` are
@@ -86,6 +90,7 @@ pub(in crate::cuda_molmoact2) struct Expert {
     pub context_k: Linear,
     pub context_v: Linear,
     pub blocks: Vec<ExpertBlock>,
+    pub packed_mlp: Option<PackedSwiGlu>,
     /// `[hidden, 2 * hidden]`: (shift, scale) of the final layer.
     pub final_modulation: Linear,
     pub final_out: Linear,
@@ -120,7 +125,10 @@ fn put_linear(c: &mut Collected, key: String, host_weight: Tensor, device: usize
     c.insert(key, upload(&host::transpose(&host_weight)?, device)?)
 }
 
-fn ingest(c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config, device: usize) -> Result<()> {
+fn ingest(
+    c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
+    device: usize, pack_expert_mlp: bool,
+) -> Result<()> {
     if host::is_skipped(name) {
         return Ok(());
     }
@@ -181,6 +189,12 @@ fn ingest(c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
         put_linear(c, name.to_owned(), permuted, device)?;
     } else if name == "model.transformer.wte.embedding" || name == "model.transformer.wte.new_embedding" {
         c.insert(name.to_owned(), b)?; // stays on the host until the tables are joined
+    } else if pack_expert_mlp && name.starts_with("model.action_expert.blocks.")
+        && [".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight"]
+            .into_iter().any(|suffix| name.ends_with(suffix))
+    {
+        // Retain checkpoint orientation until the complete trio can be validated and packed.
+        c.insert(name.to_owned(), b)?;
     } else if name.ends_with(".weight") && b.shape().ndim() == 2 {
         put_linear(c, name.to_owned(), b, device)?;
     } else {
@@ -190,14 +204,18 @@ fn ingest(c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
 }
 
 impl Bf16Weights {
-    pub fn load(dir: &Path, cfg: &MolmoAct2Config, device: usize) -> Result<Self> {
+    pub fn load(dir: &Path, cfg: &MolmoAct2Config, ctx: &CudaContext) -> Result<Self> {
+        let device = ctx.device_id();
+        let ex = &cfg.expert;
+        let packed_mlp = PackedSwiGlu::supports(ctx, ex.max_action_horizon, ex.hidden, ex.mlp_inner)
+            .then(|| PackedSwiGlu::new(ctx)).transpose()?;
         let mut c = Collected {
             tensors: BTreeMap::new(),
             inv_freq: None,
         };
         apxinf_loader::safetensors::visit_native_shards(dir, |e| bad(e), |tensors| {
             for (name, tensor) in tensors {
-                ingest(&mut c, &name, &tensor, cfg, device)?;
+                ingest(&mut c, &name, &tensor, cfg, device, packed_mlp.is_some())?;
             }
             Ok(())
         })?;
@@ -287,6 +305,30 @@ impl Bf16Weights {
         for i in 0..ex.layers {
             let p = format!("{ep}.blocks.{i}");
             let (h, inner) = (ex.hidden, ex.mlp_inner);
+            let gate = format!("{p}.mlp.gate_proj");
+            let up = format!("{p}.mlp.up_proj");
+            let down = format!("{p}.mlp.down_proj");
+            let mlp = if let Some(op) = &packed_mlp {
+                let wg = c.take(&format!("{gate}.weight"), &[inner, h])?;
+                let wu = c.take(&format!("{up}.weight"), &[inner, h])?;
+                let wd = c.take(&format!("{down}.weight"), &[h, inner])?;
+                let bias = [c.take(&format!("{gate}.bias"), &[inner])?,
+                            c.take(&format!("{up}.bias"), &[inner])?,
+                            c.take(&format!("{down}.bias"), &[h])?];
+                if let Some(weights) = op.try_pack(ctx, &wg, &wu, &wd)? {
+                    ExpertMlp::Packed { weights, bias }
+                } else {
+                    let dense = |w: &Tensor, b: Tensor| -> Result<Linear> {
+                        Ok(Linear { weight: upload(&host::transpose(w)?, device)?, bias: Some(b) })
+                    };
+                    let [bg, bu, bd] = bias;
+                    ExpertMlp::Dense { gate: dense(&wg, bg)?, up: dense(&wu, bu)?, down: dense(&wd, bd)? }
+                }
+            } else {
+                ExpertMlp::Dense { gate: linear(&mut c, &gate, inner, h, true)?,
+                    up: linear(&mut c, &up, inner, h, true)?,
+                    down: linear(&mut c, &down, h, inner, true)? }
+            };
             expert_blocks.push(ExpertBlock {
                 self_q: linear(&mut c, &format!("{p}.self_attn.q"), h, h, true)?,
                 self_k: linear(&mut c, &format!("{p}.self_attn.k"), h, h, true)?,
@@ -294,9 +336,7 @@ impl Bf16Weights {
                 self_out: linear(&mut c, &format!("{p}.self_attn.out_proj"), h, h, true)?,
                 cross_q: linear(&mut c, &format!("{p}.cross_attn.q_proj"), h, h, true)?,
                 cross_out: linear(&mut c, &format!("{p}.cross_attn.out_proj"), h, h, true)?,
-                gate: linear(&mut c, &format!("{p}.mlp.gate_proj"), inner, h, true)?,
-                up: linear(&mut c, &format!("{p}.mlp.up_proj"), inner, h, true)?,
-                down: linear(&mut c, &format!("{p}.mlp.down_proj"), h, inner, true)?,
+                mlp,
                 modulation: linear(&mut c, &format!("{p}.modulation.linear"), 9 * h, h, true)?,
             });
         }
@@ -307,6 +347,7 @@ impl Bf16Weights {
             context_k: linear(&mut c, &format!("{ep}.context_k_proj"), ex.hidden, kv_width, false)?,
             context_v: linear(&mut c, &format!("{ep}.context_v_proj"), ex.hidden, kv_width, false)?,
             blocks: expert_blocks,
+            packed_mlp,
             final_modulation: linear(&mut c, &format!("{ep}.final_layer.modulation.linear"), 2 * ex.hidden, ex.hidden, true)?,
             final_out: linear(&mut c, &format!("{ep}.final_layer.linear"), ex.max_action_dim, ex.hidden, true)?,
         };
@@ -338,7 +379,7 @@ mod tests {
                 let tensor = Tensor::from_raw(shape.clone().into(), dtype, apxinf_core::Device::Cpu, vec![]).unwrap();
                 let name = if shape.len() == 1 { "model.transformer.rotary_emb.inv_freq" } else { "linear.weight" };
                 let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
-                let error = ingest(&mut collected, name, &tensor, &cfg, 0).unwrap_err();
+                let error = ingest(&mut collected, name, &tensor, &cfg, 0, false).unwrap_err();
                 assert_eq!(error.to_string(), format!("MolmoAct2 weights: {name}: empty tensor with shape {shape:?}"));
                 assert!(collected.tensors.is_empty() && collected.inv_freq.is_none());
             }
@@ -358,7 +399,7 @@ mod tests {
         ] {
             for scalar in &scalars {
                 let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
-                let error = ingest(&mut collected, name, scalar, &cfg, 0).unwrap_err();
+                let error = ingest(&mut collected, name, scalar, &cfg, 0, false).unwrap_err();
                 let Error::Other(message) = error else {
                     panic!("expected a weight format error, got {error}");
                 };

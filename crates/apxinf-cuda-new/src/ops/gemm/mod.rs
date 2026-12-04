@@ -10,6 +10,7 @@ mod gemm_swiglu;
 mod gemv;
 pub(crate) mod nvfp4_scales;
 mod observer;
+pub mod packed_swiglu;
 mod weight;
 pub use weight::{OutputMajorSlot, RepackedWeight};
 
