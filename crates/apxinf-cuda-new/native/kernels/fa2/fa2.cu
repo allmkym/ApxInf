@@ -16,6 +16,7 @@
 #include "cross_rms_bf16.cuh"
 #if defined(APXINF_SEGMENTED_ATTENTION_SM110)
 #include "packed_bf16_attention72.cuh"
+#include "grouped_prefill_bf16.cuh"
 #endif
 
 namespace FLASH_NAMESPACE {
@@ -204,6 +205,77 @@ extern "C" cudaError_t apxinf_fa2_packed_bf16_attention72(
     using Traits = detail::PackedAttention72Traits;
     detail::packed_attention72<<<dim3((kTokens + 127) / 128, 2, kHeads), Traits::kNThreads,
                                  Traits::kSmemSize, stream>>>(params);
+    return cudaGetLastError();
+}
+
+namespace apxinf::cuda_new::cutlass_ops::detail {
+using GroupedPrefillTraits = ::Flash_fwd_kernel_traits<128, 64, 64, 4, false, false, cutlass::bfloat16_t>;
+struct GroupedPrefillParams { FLASH_NAMESPACE::Flash_fwd_params segments[4]; };
+static_assert(sizeof(GroupedPrefillParams) <= 4096 && GroupedPrefillTraits::kSmemSize == 49152);
+
+__global__ void grouped_prefill_bf16(__grid_constant__ const GroupedPrefillParams params) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned tile = blockIdx.x;
+    const int head = blockIdx.z;
+    if (tile == 0 || tile >= 9) {
+        FLASH_NAMESPACE::prefill_grouped_rowblock<GroupedPrefillTraits, false, true, false,
+            false, false, true, false, false>(params.segments[tile == 0 ? 0 : 3], head, tile == 0 ? 0 : tile - 9);
+    } else {
+        const auto& segment = params.segments[tile < 5 ? 1 : 2];
+        const unsigned row_tile = (tile - 1) % 4;
+        if (row_tile == 3) {
+            // The last six rows fold four query heads sharing one KV head into one CTA.
+            if (head % 4 == 0) {
+                FLASH_NAMESPACE::prefill_grouped_rowblock<GroupedPrefillTraits, false, false, false,
+                    false, false, true, false, false, true>(segment, head, row_tile);
+            }
+        } else {
+            FLASH_NAMESPACE::prefill_grouped_rowblock<GroupedPrefillTraits, false, false, false,
+                false, false, true, false, false>(segment, head, row_tile);
+        }
+    }
+#endif
+}
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_prepare_grouped_prefill(int device, int* supported) {
+    using namespace apxinf::cuda_new::cutlass_ops::detail;
+    if (!supported) return cudaErrorInvalidValue;
+    *supported = 0;
+    int shared = 0;
+    auto status = cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (status != cudaSuccess || shared < GroupedPrefillTraits::kSmemSize) return status;
+    status = cudaFuncSetAttribute(grouped_prefill_bf16, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  GroupedPrefillTraits::kSmemSize);
+    *supported = status == cudaSuccess;
+    return status;
+}
+
+extern "C" cudaError_t apxinf_fa2_grouped_prefill(
+    const void* q, const void* k, const void* v, const void* packed_k, const void* packed_v,
+    void* out, void* lse, int tokens, float scale, cudaStream_t stream) {
+    using namespace apxinf::cuda_new::cutlass_ops::detail;
+    if (!stream || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(packed_k) ||
+        !aligned(packed_v) || !aligned(out) || !aligned(lse) ||
+        (tokens != 487 && tokens != 489 && tokens != 497)) return cudaErrorInvalidValue;
+    constexpr int kRowBytes = 32 * 128 * sizeof(cutlass::bfloat16_t);
+    const int starts[] = {0, 4, 205, 403};
+    const int queries[] = {4, 198, 198, tokens - 403};
+    const int keys[] = {4, 400, 403, tokens};
+    GroupedPrefillParams params{};
+    auto* lse_row = static_cast<float*>(lse);
+    for (int i = 0; i < 4; ++i) {
+        auto& segment = params.segments[i];
+        fill_params(segment, true, static_cast<const char*>(q) + starts[i] * kRowBytes,
+                    i == 1 ? packed_k : k, i == 1 ? packed_v : v,
+                    static_cast<char*>(out) + starts[i] * kRowBytes, lse_row,
+                    1, queries[i], keys[i], 32, 8, 128, scale);
+        segment.is_causal = i == 0 || i == 3;
+        if (segment.is_causal) segment.window_size_right = 0;
+        lse_row += queries[i] * 32;
+    }
+    grouped_prefill_bf16<<<dim3(11, 1, 32), GroupedPrefillTraits::kNThreads,
+                           GroupedPrefillTraits::kSmemSize, stream>>>(params);
     return cudaGetLastError();
 }
 #endif

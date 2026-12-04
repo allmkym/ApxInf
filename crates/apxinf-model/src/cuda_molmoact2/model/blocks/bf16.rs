@@ -18,7 +18,7 @@
 //!   expresses exactly that (`((float(v) * float(1/255)) * 2) - 1` in FP32, one BF16 rounding); the
 //!   plain `RgbToPatches` (true FP32 division) differs from it only at byte value 127.
 use crate::cuda_molmoact2::backend::ops::{
-    attention::ShortCrossAttention, norm::{indexed_context_rms, supports_indexed_context},
+    attention::{GroupedBf16Prefill, ShortCrossAttention}, norm::{indexed_context_rms, supports_indexed_context},
     concat_rows, elementwise_activation, elementwise_add, elementwise_mul, embedding_gather, gemm, gemm_bias,
     gemm::PlanarSwiGlu,
     pointwise::silu_mul, AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
@@ -63,6 +63,7 @@ pub(in crate::cuda_molmoact2) struct Prepared {
     pub maps: PoolingMaps,
     pub plan: Vec<AttentionSegment>,
     planar_vlm_blocks: usize,
+    grouped_prefill: bool,
     /// Canonical weights for the packed layers of an unsupported profile, held for graph lifetime.
     dense_vlm_fallback: Option<Rc<Vec<Option<DenseVlmMlp>>>>,
     token_ids: Tensor,
@@ -141,7 +142,8 @@ pub(in crate::cuda_molmoact2) struct Bf16Blocks {
     attention: AttentionPolicy,
     numerics: AttentionNumerics,
     short_cross: Option<ShortCrossAttention>,
-    reported_planar_rows: RefCell<BTreeSet<usize>>,
+    grouped_prefill: Option<GroupedBf16Prefill>,
+    reported_prefill_routes: RefCell<BTreeSet<(usize, bool)>>,
     /// All-ones weights for the unit-weight RMSNorm of the two-step composition (hidden / head width).
     ones_hidden: Tensor,
     ones_head: Tensor,
@@ -593,6 +595,48 @@ fn dims(d: &[usize]) -> Shape {
     Shape::new(d.to_vec())
 }
 
+fn uses_grouped_prefill(plan: &[AttentionSegment], tokens: usize) -> bool {
+    if !GroupedBf16Prefill::supports_tokens(tokens) {
+        return false;
+    }
+    let [prefix, first, middle, second, suffix] = plan else { return false };
+    let causal = |segment: &AttentionSegment, queries: Range<usize>, keys: usize| {
+        segment.kind == SegmentKind::Causal && segment.queries == queries
+            && matches!(segment.key_ranges.as_slice(), [range] if *range == (0..keys))
+    };
+    causal(prefix, 0..4, 4)
+        && first.kind == SegmentKind::Full && first.queries == (4..202)
+        && first.key_ranges == [0..202, 205..403]
+        && causal(middle, 202..205, 205)
+        && second.kind == SegmentKind::Full && second.queries == (205..403)
+        && matches!(second.key_ranges.as_slice(), [range] if *range == (0..403))
+        && causal(suffix, 403..tokens, tokens)
+}
+
+#[cfg(test)]
+mod grouped_prefill_tests {
+    use super::{plan_prefill_segments, uses_grouped_prefill};
+
+    #[test]
+    fn grouped_prefill_requires_the_signed_mask_layout() {
+        for tokens in [423, 487, 489, 497] {
+            let mut images = vec![false; tokens];
+            images[4..202].fill(true);
+            images[205..403].fill(true);
+            let mut valid = vec![true; tokens];
+            let plan = plan_prefill_segments(&images, &valid).unwrap();
+            assert_eq!(uses_grouped_prefill(&plan, tokens), tokens != 423);
+            valid[204] = false;
+            let padded = plan_prefill_segments(&images, &valid).unwrap();
+            assert!(!uses_grouped_prefill(&padded, tokens));
+            valid[204] = true;
+            images[202] = true;
+            let shifted = plan_prefill_segments(&images, &valid).unwrap();
+            assert!(!uses_grouped_prefill(&shifted, tokens));
+        }
+    }
+}
+
 impl Bf16Blocks {
     pub fn new(
         ctx: Rc<CudaContext>,
@@ -614,6 +658,14 @@ impl Bf16Blocks {
         } else {
             None
         };
+        let text = &cfg.text;
+        let grouped_prefill = if numerics == AttentionNumerics::Flexible
+            && (text.heads, text.kv_heads, text.head_dim) == (32, 8, 128)
+        {
+            GroupedBf16Prefill::try_new(&ctx)?
+        } else {
+            None
+        };
         Ok(Self {
             ctx,
             weights,
@@ -622,7 +674,8 @@ impl Bf16Blocks {
             attention,
             numerics,
             short_cross,
-            reported_planar_rows: RefCell::new(BTreeSet::new()),
+            grouped_prefill,
+            reported_prefill_routes: RefCell::new(BTreeSet::new()),
             ones_hidden,
             ones_head,
             ones_expert_hidden,
@@ -709,12 +762,16 @@ impl Bf16Blocks {
         } else {
             None
         };
+        let grouped_prefill = self.grouped_prefill.is_some()
+            && valid.iter().all(|&value| value)
+            && uses_grouped_prefill(&plan, tokens);
         Ok(Prepared {
             tokens,
             layout,
             maps,
             plan,
             planar_vlm_blocks,
+            grouped_prefill,
             dense_vlm_fallback,
             token_ids: upload(&Tensor::from_i32(vec![tokens], &ids)?, device)?,
             zero_ids: upload(&Tensor::from_i32(vec![tokens], &vec![0i32; tokens])?, device)?,
@@ -731,9 +788,16 @@ impl Bf16Blocks {
 
     pub fn report_vlm_ffn(&self, prep: &Prepared) {
         let planar = prep.planar_vlm_blocks;
-        if planar > 0 && self.reported_planar_rows.borrow_mut().insert(prep.tokens) {
-            eprintln!("MolmoAct2 planar VLM FFN blocks: {planar}/{} (rows={})",
-                self.weights.blocks.len().saturating_sub(1), prep.tokens);
+        if (planar > 0 || prep.grouped_prefill)
+            && self.reported_prefill_routes.borrow_mut().insert((prep.tokens, prep.grouped_prefill))
+        {
+            let layers = self.weights.blocks.len().saturating_sub(1);
+            if planar > 0 {
+                eprintln!("MolmoAct2 planar VLM FFN blocks: {planar}/{layers} (rows={})", prep.tokens);
+            }
+            if prep.grouped_prefill {
+                eprintln!("MolmoAct2 grouped VLM attention blocks: {layers}/{layers} (rows={})", prep.tokens);
+            }
         }
     }
 
@@ -1045,7 +1109,18 @@ impl Bf16Blocks {
 
     fn prefill_attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, prep: &Prepared, out: &Tensor) -> Result<()> {
         let t = &self.cfg.text;
-        for seg in &prep.plan {
+        let segments = if let Some(op) = self.grouped_prefill.as_ref().filter(|_| prep.grouped_prefill) {
+            let image_keys = &prep.plan[1].key_ranges;
+            let packed_k = self.gather_ranges(k, image_keys)?;
+            let packed_v = self.gather_ranges(v, image_keys)?;
+            op.run(&self.ctx, [q, k, v], [&packed_k, &packed_v], out)?;
+            // The grouped operator writes four disjoint output ranges. Keep the
+            // existing dispatch and reduction for the short middle causal segment.
+            &prep.plan[2..3]
+        } else {
+            prep.plan.as_slice()
+        };
+        for seg in segments {
             let tq = seg.queries.len();
             let qv = self.rows_view(q, seg.queries.start, tq, &[1, tq, t.heads, t.head_dim])?;
             let ks = self.gather_ranges(k, &seg.key_ranges)?;

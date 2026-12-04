@@ -2,12 +2,14 @@ mod attention;
 pub(crate) mod contracts;
 pub(crate) mod execution;
 mod gates;
+mod grouped_prefill;
 mod kv_cache_attention;
 mod packed_bf16_attention72;
 mod segmented_attention;
 mod short_cross;
 mod softmax;
 
+pub use grouped_prefill::GroupedBf16Prefill;
 pub use packed_bf16_attention72::PackedBf16Attention72;
 pub use short_cross::ShortCrossAttention;
 
