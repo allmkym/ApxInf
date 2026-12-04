@@ -55,7 +55,12 @@ pub fn register_builtin_models() {
     #[cfg(feature = "cuda")]
     crate::cuda_cosmos_policy::register_builtin();
     #[cfg(feature = "cuda")]
+    crate::cuda_cosmos3_edge::register_builtin();
+    #[cfg(feature = "cuda")]
     crate::cuda_minimax_h3_image::register_builtin();
+    #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda")]
+    crate::cuda_minimax_h3::register_builtin();
     #[cfg(feature = "cuda")]
     registry::register("gpt_sovits", crate::cuda_gpt_sovits::load::load);
     #[cfg(feature = "cuda")]
