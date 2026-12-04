@@ -31,8 +31,20 @@ extern "C" cudaError_t apxinf_packed_swiglu_m10_k768_n3072_sm110(
         packed_swiglu_down::Plan{product, down}, partial);
     if (status != cudaSuccess) return status;
     using namespace packed_swiglu_down;
-    finish_down_modulated<<<kResidualRows, kResidualThreads, 0, stream>>>(
-        partial, down_bias, residual, gate_style + 2 * (kResidualWidth / 2),
+    finish_gated_modulation<true><<<kResidualRows, kResidualThreads, 0, stream>>>(
+        partial, down_bias, nullptr, residual, gate_style + kResidualWidth,
+        scale, shift, hidden, modulated, eps);
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t apxinf_gated_rms_modulated_sm110(
+    const __nv_bfloat162* branch, const __nv_bfloat162* residual,
+    const __nv_bfloat162* gate_style, const __nv_bfloat162* scale,
+    const __nv_bfloat162* shift, __nv_bfloat162* hidden, __nv_bfloat162* modulated,
+    float eps, cudaStream_t stream) {
+    using namespace packed_swiglu_down;
+    finish_gated_modulation<false><<<kResidualRows, kResidualThreads, 0, stream>>>(
+        nullptr, nullptr, branch, residual, gate_style + kResidualWidth,
         scale, shift, hidden, modulated, eps);
     return cudaGetLastError();
 }

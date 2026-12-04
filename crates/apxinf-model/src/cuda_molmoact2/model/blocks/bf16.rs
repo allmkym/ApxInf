@@ -28,6 +28,7 @@ use crate::cuda_molmoact2::backend::{
     CudaBuffer, CudaContext, GatherArgs, GatherPatchGeometry, GatherSemantic, NormArgs,
 };
 use crate::cuda_molmoact2::config::MolmoAct2Config;
+use crate::cuda_molmoact2::model::VlmState;
 use crate::cuda_molmoact2::math::{
     half_swap_ids, plan_prefill_segments, rope_operands_per_head, rope_table, two_view_layout, AttentionSegment,
     PoolingMaps, SegmentKind, TokenLayout, NUM_VIEWS,
@@ -476,6 +477,12 @@ mod expert {
             }
         }
 
+        /// A prepared time-only modulation vector repeats across every action row.
+        fn compact_expert_modulation(&self, scale: &Tensor, shift: &Tensor) -> Result<(Tensor, Tensor)> {
+            let shape = [1, self.cfg.expert.hidden];
+            Ok((self.rows_view(scale, 0, 1, &shape)?, self.rows_view(shift, 0, 1, &shape)?))
+        }
+
         /// Return the residual and, for a packed FFN, the next projection's modulated input.
         fn expert_block(
             &self,
@@ -497,6 +504,26 @@ mod expert {
                 out.reshape(dims(&[rows, ex.hidden]))
             };
             let per_head = |t: &Tensor| -> Result<Tensor> { t.reshape(dims(&[rows * heads, hd])) };
+
+            use crate::cuda_molmoact2::{
+                backend::ops::gemm::packed_swiglu::ResidualRmsModulation,
+                weights::ExpertMlp,
+            };
+            let residual_modulation = |residual: &Tensor, branch: &Tensor, stage: usize| -> Result<(Tensor, Tensor)> {
+                let style = self.residual_style(m, step, stage)?;
+                let scale = self.stage_rows(&m.one_plus_scale, step, stage + 1, cache)?;
+                let shift = self.stage_rows(&m.shift, step, stage + 1, cache)?;
+                if matches!(&blk.mlp, ExpertMlp::Packed { .. }) {
+                    let (scale, shift) = self.compact_expert_modulation(&scale, &shift)?;
+                    return ResidualRmsModulation {
+                        residual, gate_style: &style, scale: &scale, shift: &shift, eps: EXPERT_NORM_EPS,
+                    }.run(&self.ctx, branch);
+                }
+                let hidden = self.gated_residual(residual, branch, &style)?;
+                let norm = self.expert_rms(&hidden, EXPERT_NORM_EPS)?;
+                let input = self.modulate(&norm, &scale, &shift)?;
+                Ok((hidden, input))
+            };
 
             // self-attention: Q/K non-affine norm, RoPE, no mask, no causal.
             let h = match prepared_input {
@@ -521,11 +548,9 @@ mod expert {
                     attention(&q, &k, &v.reshape(dims(&[1, rows, heads, hd]))?)?
                 }
             };
-            let x1 = self.gated_residual(x, &self.linear(&attn, &blk.self_out)?, &self.residual_style(m, step, 0)?)?;
+            let (x1, h) = residual_modulation(x, &self.linear(&attn, &blk.self_out)?, 0)?;
 
             // cross-attention over this layer's context; the queries are normalised, the keys already are.
-            let n = self.expert_rms(&x1, EXPERT_NORM_EPS)?;
-            let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 1, cache)?, &self.stage_rows(&m.shift, step, 1, cache)?)?;
             let q = self.linear(&h, &blk.cross_q)?;
             let attn = if let Some(op) = short_cross {
                 op.run(&self.ctx, &q, &context.0, &context.1, &self.ones_expert_head, ex.qk_norm_eps)?
@@ -533,12 +558,9 @@ mod expert {
                 let q = self.expert_rms(&per_head(&q)?, ex.qk_norm_eps)?;
                 attention(&q.reshape(dims(&[1, rows, heads, hd]))?, &context.0, &context.1)?
             };
-            let x2 = self.gated_residual(&x1, &self.linear(&attn, &blk.cross_out)?, &self.residual_style(m, step, 1)?)?;
+            let (x2, h) = residual_modulation(&x1, &self.linear(&attn, &blk.cross_out)?, 1)?;
 
             // MLP: down(silu(gate(h)) * up(h)).
-            let n = self.expert_rms(&x2, EXPERT_NORM_EPS)?;
-            let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 2, cache)?, &self.stage_rows(&m.shift, step, 2, cache)?)?;
-            use crate::cuda_molmoact2::weights::ExpertMlp;
             let style = self.residual_style(m, step, 2)?;
             match &blk.mlp {
                 ExpertMlp::Dense { gate, up, down } => {
@@ -548,11 +570,11 @@ mod expert {
                     Ok((self.gated_residual(&x2, &mlp, &style)?, None))
                 }
                 ExpertMlp::Packed { weights, bias: [gate, up, down] } => {
-                    use crate::cuda_molmoact2::backend::ops::gemm::packed_swiglu::ResidualRmsModulation;
                     let op = self.weights.expert.packed_mlp.as_ref().ok_or_else(|| {
                         Error::Other("packed Expert weights are missing their activation table".into())
                     })?;
                     let (scale, shift) = self.expert_input_modulation(index + 1, step, cache)?;
+                    let (scale, shift) = self.compact_expert_modulation(&scale, &shift)?;
                     let (hidden, input) = op.run(&self.ctx, &h, weights, [gate, up, down], ResidualRmsModulation {
                         residual: &x2, gate_style: &style, scale: &scale, shift: &shift, eps: EXPERT_NORM_EPS,
                     })?;
@@ -1167,10 +1189,7 @@ impl Bf16Blocks {
     fn prefill_attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, prep: &Prepared, out: &Tensor) -> Result<()> {
         let t = &self.cfg.text;
         let segments = if let Some(op) = self.grouped_prefill.as_ref().filter(|_| prep.grouped_prefill) {
-            let image_keys = &prep.plan[1].key_ranges;
-            let packed_k = self.gather_ranges(k, image_keys)?;
-            let packed_v = self.gather_ranges(v, image_keys)?;
-            op.run(&self.ctx, [q, k, v], [&packed_k, &packed_v], out)?;
+            op.run(&self.ctx, [q, k, v], out)?;
             // The grouped operator writes four disjoint output ranges. Keep the
             // existing dispatch and reduction for the short middle causal segment.
             &prep.plan[2..3]
@@ -1191,7 +1210,12 @@ impl Bf16Blocks {
         Ok(())
     }
 
-    pub(in crate::cuda_molmoact2::model) fn prefill_range(&self, mut x: Tensor, prep: &Prepared, layers: Range<usize>) -> Result<(Tensor, Vec<LayerKv>)> {
+    pub(in crate::cuda_molmoact2::model) fn prefill_range(
+        &self,
+        mut state: VlmState,
+        prep: &Prepared,
+        layers: Range<usize>,
+    ) -> Result<(VlmState, Vec<LayerKv>)> {
         let t = &self.cfg.text;
         let tokens = prep.tokens;
         let mut kv = Vec::with_capacity(layers.len());
@@ -1201,7 +1225,11 @@ impl Bf16Blocks {
         let include_last = layers.end == self.weights.blocks.len();
         for i in layers.start..layers.end.min(preceding.len()) {
             let blk = &preceding[i];
-            let h = self.rms(&x, &blk.attn_norm, t.eps, prep)?;
+            let x = state.residual;
+            let h = match state.normalized.take() {
+                Some(normalized) => normalized,
+                None => self.rms(&x, &blk.attn_norm, t.eps, prep)?,
+            };
             let q = self.linear(&h, &blk.q)?.reshape(dims(&[tokens, t.heads, t.head_dim]))?;
             let k = self.linear(&h, &blk.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
             let v = self.linear(&h, &blk.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
@@ -1229,17 +1257,26 @@ impl Bf16Blocks {
                 let up = self.linear(&n, &weights.up)?;
                 Ok((residual, self.linear(&silu_mul(&self.ctx, &gate, &up)?, &weights.down)?))
             };
-            let (x1, m) = match &blk.mlp {
-                VlmMlp::Dense(weights) => dense(weights)?,
+            let next = &self.weights.blocks[i + 1];
+            state = match &blk.mlp {
+                VlmMlp::Dense(weights) => {
+                    let (residual, down) = dense(weights)?;
+                    VlmState::from_residual(self.add(&residual, &down)?)
+                }
                 VlmMlp::Planar(weights) if prep.planar_vlm_blocks > 0 => {
                     let op = self.weights.vlm_planar.as_ref().ok_or_else(|| {
                         Error::Other("MolmoAct2 VLM: missing planar SwiGLU operator".into())
                     })?;
                     if t.eps == 1.0e-6 {
-                        op.run_residual_rms(&self.ctx, &x, &o, &blk.ff_norm, t.eps, weights)?
+                        let (residual, down) = op.run_residual_rms(&self.ctx, &x, &o, &blk.ff_norm, t.eps, weights)?;
+                        // The next block needs both the rounded residual and its attention input.
+                        // The segmented graph carries both across the same VLM child edge.
+                        let (residual, normalized) = op.residual_rms(&self.ctx, &residual, &down, &next.attn_norm, t.eps)?;
+                        VlmState { residual, normalized: Some(normalized) }
                     } else {
                         let (residual, n) = separate()?;
-                        (residual, op.run(&self.ctx, &n, weights)?)
+                        let down = op.run(&self.ctx, &n, weights)?;
+                        VlmState::from_residual(self.add(&residual, &down)?)
                     }
                 }
                 VlmMlp::Planar(_) => {
@@ -1247,21 +1284,24 @@ impl Bf16Blocks {
                         .and_then(|fallback| fallback[i].as_ref()).ok_or_else(|| {
                             Error::Other("MolmoAct2 VLM: missing dense fallback for packed SwiGLU".into())
                         })?;
-                    dense(weights)?
+                    let (residual, down) = dense(weights)?;
+                    VlmState::from_residual(self.add(&residual, &down)?)
                 }
             };
-            x = self.add(&x1, &m)?;
             kv.push(LayerKv { key: k_out, value: v });
         }
         if include_last {
             // The action expert consumes the final block's K/V, formed before attention and the MLP.
-            let h = self.rms(&x, &last.attn_norm, t.eps, prep)?;
+            let h = match state.normalized.take() {
+                Some(normalized) => normalized,
+                None => self.rms(&state.residual, &last.attn_norm, t.eps, prep)?,
+            };
             let k = self.linear(&h, &last.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
             let v = self.linear(&h, &last.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
             let key = self.qk_norm_rope(&k, &last.k_norm, Qk::Key, prep)?;
             kv.push(LayerKv { key, value: v });
         }
-        Ok((x, kv))
+        Ok((state, kv))
     }
 
     pub(in crate::cuda_molmoact2::model) fn encode_prefix(&self, rgb: &CudaBuffer, prep: &Prepared) -> Result<Tensor> {
@@ -1273,7 +1313,8 @@ impl Bf16Blocks {
     /// Vision encoder -> pooling connector -> embedding merge -> 36-layer prefill.
     pub fn encode(&self, rgb: &CudaBuffer, prep: &Prepared) -> Result<Vec<LayerKv>> {
         let x = self.encode_prefix(rgb, prep)?;
-        let (_, kv) = self.prefill_range(x, prep, 0..self.weights.blocks.len())?;
+        let state = VlmState::from_residual(x);
+        let (_, kv) = self.prefill_range(state, prep, 0..self.weights.blocks.len())?;
         Ok(kv)
     }
 }

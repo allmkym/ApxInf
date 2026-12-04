@@ -213,6 +213,20 @@ using GroupedPrefillTraits = ::Flash_fwd_kernel_traits<128, 64, 64, 4, false, fa
 struct GroupedPrefillParams { FLASH_NAMESPACE::Flash_fwd_params segments[4]; };
 static_assert(sizeof(GroupedPrefillParams) <= 4096 && GroupedPrefillTraits::kSmemSize == 49152);
 
+constexpr int kPackedKvRows = 400;
+constexpr int kKvRowVectors = 8 * 128 * sizeof(cutlass::bfloat16_t) / sizeof(uint4);
+
+__global__ void gather_grouped_prefill_kv(
+    const uint4* k, const uint4* v, uint4* packed_k, uint4* packed_v) {
+    const int row = blockIdx.x;
+    // The first image's keys skip the middle causal segment at rows 202..205.
+    const int source_row = row + (row >= 202 ? 3 : 0);
+    const int source = source_row * kKvRowVectors + threadIdx.x;
+    const int target = row * kKvRowVectors + threadIdx.x;
+    packed_k[target] = k[source];
+    packed_v[target] = v[source];
+}
+
 __global__ void grouped_prefill_bf16(__grid_constant__ const GroupedPrefillParams params) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned tile = blockIdx.x;
@@ -252,12 +266,17 @@ extern "C" cudaError_t apxinf_fa2_prepare_grouped_prefill(int device, int* suppo
 }
 
 extern "C" cudaError_t apxinf_fa2_grouped_prefill(
-    const void* q, const void* k, const void* v, const void* packed_k, const void* packed_v,
+    const void* q, const void* k, const void* v, void* packed_k, void* packed_v,
     void* out, void* lse, int tokens, float scale, cudaStream_t stream) {
     using namespace apxinf::cuda_new::cutlass_ops::detail;
     if (!stream || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(packed_k) ||
         !aligned(packed_v) || !aligned(out) || !aligned(lse) ||
         (tokens != 487 && tokens != 489 && tokens != 497)) return cudaErrorInvalidValue;
+    gather_grouped_prefill_kv<<<kPackedKvRows, kKvRowVectors, 0, stream>>>(
+        static_cast<const uint4*>(k), static_cast<const uint4*>(v),
+        static_cast<uint4*>(packed_k), static_cast<uint4*>(packed_v));
+    if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
+
     constexpr int kRowBytes = 32 * 128 * sizeof(cutlass::bfloat16_t);
     const int starts[] = {0, 4, 205, 403};
     const int queries[] = {4, 198, 198, tokens - 403};

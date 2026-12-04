@@ -289,6 +289,19 @@ impl PlanarSwiGlu {
         eps: f32,
         weights: &PlanarSwiGluWeights,
     ) -> Result<(Tensor, Tensor)> {
+        let (residual, normalized) = self.residual_rms(ctx, a, b, norm_weight, eps)?;
+        Ok((residual, self.run(ctx, &normalized, weights)?))
+    }
+
+    /// Form the rounded residual and its weighted RMS normalization.
+    pub fn residual_rms(
+        &self,
+        ctx: &CudaContext,
+        a: &Tensor,
+        b: &Tensor,
+        norm_weight: &Tensor,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor)> {
         #[cfg(apxinf_segmented_attention_sm110)]
         {
             let &[rows, HIDDEN] = a.shape().dims() else {
@@ -317,12 +330,11 @@ impl PlanarSwiGlu {
                 check(apxinf_planar_swiglu_residual_rms(a.ptr(), b.ptr(), w.ptr(), r.ptr(), n.ptr(),
                     rows as i32, eps, stream.handle()), "residual RMSNorm")
             }).map_err(Error::Cuda)?;
-            let output = self.run(ctx, &normalized, weights)?;
-            Ok((residual, output))
+            Ok((residual, normalized))
         }
         #[cfg(not(apxinf_segmented_attention_sm110))]
         {
-            let _ = (ctx, a, b, norm_weight, eps, weights);
+            let _ = (ctx, a, b, norm_weight, eps);
             Err(Error::Other("planar SwiGLU is unavailable for this build".into()))
         }
     }

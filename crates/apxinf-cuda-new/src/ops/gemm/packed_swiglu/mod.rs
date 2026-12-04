@@ -17,6 +17,17 @@ use {
 
 #[cfg(apxinf_segmented_attention_sm110)]
 unsafe extern "C" {
+    fn apxinf_gated_rms_modulated_sm110(
+        branch: *const c_void,
+        residual: *const c_void,
+        gate_style: *const c_void,
+        scale: *const c_void,
+        shift: *const c_void,
+        hidden: *mut c_void,
+        modulated: *mut c_void,
+        eps: f32,
+        stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
     fn apxinf_packed_swiglu_fill_sm110(
         lut: *mut c_void,
         stream: raw::cudaStream_t,
@@ -61,11 +72,71 @@ pub struct ResidualRmsModulation<'a> {
     pub residual: &'a Tensor,
     /// `[1, 3, 768]` style in shift, scale, gate order. Only the gate row is read.
     pub gate_style: &'a Tensor,
-    /// The next projection's pre-rounded `1 + scale`, expanded to `[10, 768]`.
+    /// The next projection's pre-rounded `1 + scale`, stored once as `[1, 768]`.
     pub scale: &'a Tensor,
-    /// The next projection's shift, expanded to `[10, 768]`.
+    /// The next projection's shift, stored once as `[1, 768]`.
     pub shift: &'a Tensor,
     pub eps: f32,
+}
+
+#[cfg(apxinf_segmented_attention_sm110)]
+fn bind_epilogue_operand(ctx: &CudaContext, tensor: &Tensor, shape: &[usize]) -> Result<CudaBuffer> {
+    if tensor.dtype() != DType::BF16 || tensor.shape().dims() != shape {
+        return Err(Error::Other("invalid gated RMS modulation operand".into()));
+    }
+    let buffer = CudaBuffer::from_tensor(tensor).map_err(Error::Cuda)?;
+    if buffer.device() != ctx.device_id() || buffer.ptr() as usize % 4 != 0 {
+        return Err(Error::Other("invalid gated RMS modulation device or alignment".into()));
+    }
+    Ok(buffer)
+}
+
+impl ResidualRmsModulation<'_> {
+    #[cfg(apxinf_segmented_attention_sm110)]
+    fn bind(&self, ctx: &CudaContext) -> Result<[CudaBuffer; 4]> {
+        if !self.eps.is_finite() || self.eps <= 0.0 {
+            return Err(Error::Other("gated RMS epsilon must be finite and positive".into()));
+        }
+        Ok([
+            bind_epilogue_operand(ctx, self.residual, &[10, 768])?,
+            bind_epilogue_operand(ctx, self.gate_style, &[1, 3, 768])?,
+            bind_epilogue_operand(ctx, self.scale, &[1, 768])?,
+            bind_epilogue_operand(ctx, self.shift, &[1, 768])?,
+        ])
+    }
+
+    /// Apply the staged BF16 epilogue to a dense 10×768 branch on SM110.
+    pub fn run(&self, ctx: &CudaContext, branch: &Tensor) -> Result<(Tensor, Tensor)> {
+        #[cfg(apxinf_segmented_attention_sm110)]
+        {
+            if ctx.caps().sm != 110 {
+                return Err(Error::Other("gated RMS modulation requires SM110".into()));
+            }
+            let stream = ctx.stream();
+            workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+            let branch = bind_epilogue_operand(ctx, branch, &[10, 768])?;
+            let [residual, gate_style, scale, shift] = self.bind(ctx)?;
+            let hidden = ctx.allocate_output(Shape::new(vec![10, 768]), DType::BF16)?;
+            let modulated = ctx.allocate_output(Shape::new(vec![10, 768]), DType::BF16)?;
+            let hidden_buffer = CudaBuffer::from_tensor(&hidden).map_err(Error::Cuda)?;
+            let modulated_buffer = CudaBuffer::from_tensor(&modulated).map_err(Error::Cuda)?;
+            for buffer in [&branch, &residual, &gate_style, &scale, &shift, &hidden_buffer, &modulated_buffer] {
+                workspace::retain_buffer(&buffer.retained_for_execution());
+            }
+            stream.with_current_device(|| unsafe {
+                raw::check_cuda(apxinf_gated_rms_modulated_sm110(
+                    branch.ptr(), residual.ptr(), gate_style.ptr(), scale.ptr(), shift.ptr(),
+                    hidden_buffer.ptr(), modulated_buffer.ptr(), self.eps, stream.handle(),
+                ))
+            }).map_err(Error::Cuda)?;
+            Ok((hidden, modulated))
+        }
+        #[cfg(not(apxinf_segmented_attention_sm110))]
+        {
+            let _ = (ctx, branch);
+            Err(Error::Other("gated RMS modulation is not compiled for this build".into()))
+        }
+    }
 }
 
 impl PackedSwiGlu {
@@ -158,27 +229,13 @@ impl PackedSwiGlu {
                     return Err(Error::Other("invalid packed SwiGLU bias".into()));
                 }
             }
-            let ResidualRmsModulation { residual, gate_style, scale, shift, eps } = epilogue;
-            for (tensor, shape) in [(residual, &[10, 768][..]), (gate_style, &[1, 3, 768]),
-                                    (scale, &[10, 768]), (shift, &[10, 768])] {
-                if tensor.dtype() != DType::BF16 || tensor.shape().dims() != shape {
-                    return Err(Error::Other("invalid packed SwiGLU residual or modulation operand".into()));
-                }
-            }
-            if !eps.is_finite() || eps <= 0.0 {
-                return Err(Error::Other("packed SwiGLU RMS epsilon must be finite and positive".into()));
-            }
+            let [residual, gate_style, scale, shift] = epilogue.bind(ctx)?;
             let stream = ctx.stream();
             workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
             let buffer = |t: &Tensor| CudaBuffer::from_tensor(t).map_err(Error::Cuda);
             let (a, gb, ub, db) = (buffer(input)?, buffer(bias[0])?, buffer(bias[1])?, buffer(bias[2])?);
-            let residual = buffer(residual)?;
-            let gate_style = buffer(gate_style)?;
-            let scale = buffer(scale)?;
-            let shift = buffer(shift)?;
             let bindings = [(&a, 16), (&gb, 4), (&ub, 4), (&db, 2), (&self.lut, 2),
-                            (&weights.gate_up, 16), (&weights.down, 16), (&residual, 4),
-                            (&gate_style, 4), (&scale, 4), (&shift, 4)];
+                            (&weights.gate_up, 16), (&weights.down, 16)];
             for (b, align) in bindings {
                 if b.device() != ctx.device_id() || b.ptr() as usize % align != 0 {
                     return Err(Error::Other("invalid packed SwiGLU device or alignment".into()));
@@ -192,7 +249,7 @@ impl PackedSwiGlu {
             let modulated_buffer = buffer(&modulated)?;
             // Keep graph pointers valid without extending arena suballocation leases.
             for b in bindings.into_iter().map(|(buffer, _)| buffer)
-                .chain([&product, &partial, &hidden_buffer, &modulated_buffer]) {
+                .chain([&residual, &gate_style, &scale, &shift, &product, &partial, &hidden_buffer, &modulated_buffer]) {
                 workspace::retain_buffer(&b.retained_for_execution());
             }
             stream.with_current_device(|| unsafe {
@@ -200,7 +257,7 @@ impl PackedSwiGlu {
                     a.ptr(), weights.gate_up.ptr(), weights.down.ptr(), self.lut.ptr(),
                     gb.ptr(), ub.ptr(), db.ptr(), product.ptr(), partial.ptr(), residual.ptr(),
                     gate_style.ptr(), scale.ptr(), shift.ptr(), hidden_buffer.ptr(),
-                    modulated_buffer.ptr(), eps, stream.handle(),
+                    modulated_buffer.ptr(), epilogue.eps, stream.handle(),
                 ))
             }).map_err(Error::Cuda)?;
             Ok((hidden, modulated))

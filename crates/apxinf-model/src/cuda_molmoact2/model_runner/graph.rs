@@ -66,12 +66,13 @@ pub(super) fn capture_segmented(
     })?;
     let mut vlm = Vec::with_capacity(GRAPH_GROUPS);
     let mut expert = Vec::with_capacity(GRAPH_GROUPS);
+    let embedding = crate::cuda_molmoact2::model::VlmState::from_residual(embedding);
     let mut vlm_outputs: Vec<VlmGroup> = Vec::with_capacity(GRAPH_GROUPS);
     let mut expert_outputs: Vec<ExpertStep> = Vec::with_capacity(GRAPH_GROUPS);
     let mut context = ExpertContext::with_capacity(GRAPH_GROUPS * GRAPH_GROUP_LAYERS);
     for group in 0..GRAPH_GROUPS {
         let first = group * GRAPH_GROUP_LAYERS;
-        let input = vlm_outputs.last().map_or(&embedding, |previous| &previous.residual);
+        let input = vlm_outputs.last().map_or(&embedding, |previous| &previous.state);
         let (child, output) = capture_child(ctx, capacities, &mut probe_bytes, || {
             model.prefill_group(input, plan, first..first + GRAPH_GROUP_LAYERS)
         })?;

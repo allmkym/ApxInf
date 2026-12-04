@@ -306,8 +306,10 @@ __device__ __forceinline__ float ordered_down_bias(
     return __fadd_rn(sum, __bfloat162float(bias));
 }
 
-__global__ __launch_bounds__(kResidualThreads) void finish_down_modulated(
-    const float* planes, const __nv_bfloat16* bias, const __nv_bfloat162* residual,
+template <bool PackedDown>
+__global__ __launch_bounds__(kResidualThreads) void finish_gated_modulation(
+    const float* planes, const __nv_bfloat16* bias, const __nv_bfloat162* dense_branch,
+    const __nv_bfloat162* residual,
     const __nv_bfloat162* gate, const __nv_bfloat162* scale, const __nv_bfloat162* shift,
     __nv_bfloat162* hidden, __nv_bfloat162* modulated, float eps) {
     __shared__ float roots[kResidualThreads / 16];
@@ -320,9 +322,14 @@ __global__ __launch_bounds__(kResidualThreads) void finish_down_modulated(
     for (int pair = 0; pair < kPairsPerThread; ++pair) {
         const int col = thread + pair * kResidualThreads;
         const int offset = row + col;
-        const float lo = ordered_down_bias(planes, 2 * offset, bias[2 * col]);
-        const float hi = ordered_down_bias(planes, 2 * offset + 1, bias[2 * col + 1]);
-        const auto branch = __float22bfloat162_rn(make_float2(lo, hi));
+        __nv_bfloat162 branch;
+        if constexpr (PackedDown) {
+            const float lo = ordered_down_bias(planes, 2 * offset, bias[2 * col]);
+            const float hi = ordered_down_bias(planes, 2 * offset + 1, bias[2 * col + 1]);
+            branch = __float22bfloat162_rn(make_float2(lo, hi));
+        } else {
+            branch = dense_branch[offset];
+        }
         const auto update = __hmul2_rn(branch, gate[col]);
         const auto next = __hadd2_rn(residual[offset], update);
         hidden[offset] = next;
@@ -345,11 +352,11 @@ __global__ __launch_bounds__(kResidualThreads) void finish_down_modulated(
     const float inv = rsqrtf(sum / kResidualWidth + eps);
 #pragma unroll
     for (int pair = 0; pair < kPairsPerThread; ++pair) {
-        const int offset = row + thread + pair * kResidualThreads;
+        const int col = thread + pair * kResidualThreads;
         const auto value = values[pair];
         const auto unit = __float22bfloat162_rn(make_float2(value.x * inv, value.y * inv));
-        const auto scaled = __hmul2_rn(unit, scale[offset]);
-        modulated[offset] = __hadd2_rn(scaled, shift[offset]);
+        const auto scaled = __hmul2_rn(unit, scale[col]);
+        modulated[row + col] = __hadd2_rn(scaled, shift[col]);
     }
 }
 

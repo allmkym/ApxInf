@@ -16,8 +16,8 @@ unsafe extern "C" {
         q: *const c_void,
         k: *const c_void,
         v: *const c_void,
-        packed_k: *const c_void,
-        packed_v: *const c_void,
+        packed_k: *mut c_void,
+        packed_v: *mut c_void,
         out: *mut c_void,
         lse: *mut c_void,
         tokens: i32,
@@ -63,14 +63,8 @@ impl GroupedBf16Prefill {
     }
 
     /// Writes rows `0..202` and `205..tokens` of `out`. The caller computes the middle
-    /// causal segment separately. `packed` contains K and V rows `[0..202, 205..403]`.
-    pub fn run(
-        &self,
-        ctx: &CudaContext,
-        qkv: [&Tensor; 3],
-        packed: [&Tensor; 2],
-        out: &Tensor,
-    ) -> Result<()> {
+    /// causal segment separately. The first image uses packed K/V rows `[0..202, 205..403]`.
+    pub fn run(&self, ctx: &CudaContext, qkv: [&Tensor; 3], out: &Tensor) -> Result<()> {
         #[cfg(apxinf_segmented_attention_sm110)]
         {
             let tokens = qkv[0].shape().dims().first().copied().unwrap_or_default();
@@ -92,12 +86,10 @@ impl GroupedBf16Prefill {
                 bind(qkv[0], [tokens, 32, 128])?,
                 bind(qkv[1], [tokens, 8, 128])?,
                 bind(qkv[2], [tokens, 8, 128])?,
-                bind(packed[0], [400, 8, 128])?,
-                bind(packed[1], [400, 8, 128])?,
             ];
             let out_start = output.ptr() as usize;
             let out_end = out_start + out.size_in_bytes();
-            for (buffer, tensor) in inputs.iter().zip(qkv.into_iter().chain(packed)) {
+            for (buffer, tensor) in inputs.iter().zip(qkv) {
                 let start = buffer.ptr() as usize;
                 if start < out_end && out_start < start + tensor.size_in_bytes() {
                     return Err(Error::Other("grouped BF16 prefill output aliases input".into()));
@@ -105,20 +97,23 @@ impl GroupedBf16Prefill {
             }
             let stream = ctx.stream();
             workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+            const PACKED_KV_BYTES: usize = 400 * 8 * 128 * 2;
+            let packed_k = workspace::output_buffer_uninitialized(ctx, PACKED_KV_BYTES)?;
+            let packed_v = workspace::output_buffer_uninitialized(ctx, PACKED_KV_BYTES)?;
             let lse = workspace::output_buffer_uninitialized(ctx, (tokens - 3) * 32 * 4)?;
-            for buffer in inputs.iter().chain([&output, &lse]) {
+            for buffer in inputs.iter().chain([&output, &packed_k, &packed_v, &lse]) {
                 workspace::retain_buffer(&buffer.retained_for_execution());
             }
             stream.with_current_device(|| unsafe {
                 raw::check_cuda(apxinf_fa2_grouped_prefill(
-                    inputs[0].ptr(), inputs[1].ptr(), inputs[2].ptr(), inputs[3].ptr(), inputs[4].ptr(),
+                    inputs[0].ptr(), inputs[1].ptr(), inputs[2].ptr(), packed_k.ptr(), packed_v.ptr(),
                     output.ptr(), lse.ptr(), tokens as i32, 1.0 / 128.0_f32.sqrt(), stream.handle(),
                 ))
             }).map_err(Error::Cuda)
         }
         #[cfg(not(apxinf_segmented_attention_sm110))]
         {
-            let _ = (ctx, qkv, packed, out);
+            let _ = (ctx, qkv, out);
             Err(Error::Other("grouped BF16 prefill is unavailable for this build".into()))
         }
     }

@@ -24,8 +24,20 @@ use std::rc::Rc;
 pub(in crate::cuda_molmoact2) const GRAPH_GROUP_LAYERS: usize = 3;
 pub(in crate::cuda_molmoact2) const GRAPH_GROUPS: usize = 12;
 
+#[derive(Clone)]
+pub(in crate::cuda_molmoact2) struct VlmState {
+    residual: Tensor,
+    normalized: Option<Tensor>,
+}
+
+impl VlmState {
+    pub fn from_residual(residual: Tensor) -> Self {
+        Self { residual, normalized: None }
+    }
+}
+
 pub(in crate::cuda_molmoact2) struct VlmGroup {
-    pub residual: Tensor,
+    pub state: VlmState,
     kv: Vec<LayerKv>,
 }
 
@@ -117,9 +129,9 @@ impl MolmoAct2Model {
         self.blocks.encode_prefix(rgb, &plan.prepared)
     }
 
-    pub fn prefill_group(&self, input: &Tensor, plan: &RequestPlan, layers: Range<usize>) -> Result<VlmGroup> {
-        let (residual, kv) = self.blocks.prefill_range(input.clone(), &plan.prepared, layers)?;
-        Ok(VlmGroup { residual, kv })
+    pub fn prefill_group(&self, input: &VlmState, plan: &RequestPlan, layers: Range<usize>) -> Result<VlmGroup> {
+        let (state, kv) = self.blocks.prefill_range(input.clone(), &plan.prepared, layers)?;
+        Ok(VlmGroup { state, kv })
     }
 
     pub fn expert_step_group(
