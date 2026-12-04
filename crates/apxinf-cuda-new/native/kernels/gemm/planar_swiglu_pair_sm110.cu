@@ -48,7 +48,11 @@ struct PlanarSwigluScheduler : PersistentTileSchedulerSm100<Cluster, Stages> {
   template <class Pipe, class State>
   CUTLASS_DEVICE auto fetch_next_work(Work cur, Pipe&, State) const {
     int id = 4 * cur.N_idx + cur.M_idx / 2;
-    return cute::make_tuple(decode(id + 10, cur.M_idx % 2), false);
+    auto next = decode(id + 10, cur.M_idx % 2);
+    // All CTAs signal when they reach their final tile. The down projection
+    // may load B early, but must wait before accessing the planar output.
+    if (!next.is_valid()) cudaTriggerProgrammaticLaunchCompletion();
+    return cute::make_tuple(next, false);
   }
 };
 
@@ -69,6 +73,54 @@ using Cluster = Shape<_2, _1, _1>;
 using AtomTile = Shape<_128, _256, _64>;
 constexpr int kStages = 3;
 constexpr int kFullN = 2 * kIntermediate;
+constexpr int kRmsThreads = 128;
+constexpr int kRmsPairs = kHidden / (2 * kRmsThreads);
+static_assert(kRmsPairs * 2 * kRmsThreads == kHidden);
+
+// BF16 residual and two-round weighted RMS. The even and odd accumulators
+// reproduce the 256-lane reduction tree used by the separate RMS kernel.
+__global__ void rounded_residual_rms(const __nv_bfloat162* a, const __nv_bfloat162* b,
+    const __nv_bfloat162* weight, __nv_bfloat162* residual, __nv_bfloat162* normalized, float eps) {
+  cudaTriggerProgrammaticLaunchCompletion();  // gate/up may now prefetch weights only
+  const int lane = threadIdx.x;
+  const int base = blockIdx.x * (kHidden / 2);
+  __shared__ float partial[8], inverse;
+  __nv_bfloat162 values[kRmsPairs];
+  float even = 0.0f, odd = 0.0f;
+#pragma unroll
+  for (int j = 0; j < kRmsPairs; ++j) {
+    const int i = base + lane + j * kRmsThreads;
+    residual[i] = values[j] = __hadd2_rn(a[i], b[i]);
+    const float2 v = __bfloat1622float2(values[j]);
+    even = __fmaf_rn(v.x, v.x, even);
+    odd = __fmaf_rn(v.y, v.y, odd);
+  }
+#pragma unroll
+  for (int shift = 8; shift > 0; shift >>= 1) {
+    even = __fadd_rn(even, __shfl_down_sync(0xffffffff, even, shift, 16));
+    odd = __fadd_rn(odd, __shfl_down_sync(0xffffffff, odd, shift, 16));
+  }
+  if ((lane & 15) == 0) partial[lane >> 4] = __fadd_rn(even, odd);
+  __syncthreads();
+  if (lane < 32) {
+    float sum = lane < 8 ? partial[lane] : 0.0f;
+#pragma unroll
+    for (int shift = 16; shift > 0; shift >>= 1) {
+      sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, shift));
+    }
+    if (lane == 0) inverse = rsqrtf(sum / kHidden + eps);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = 0; j < kRmsPairs; ++j) {
+    const int col = lane + j * kRmsThreads;
+    const float2 v = __bfloat1622float2(values[j]);
+    const float2 w = __bfloat1622float2(weight[col]);
+    const auto unit = __floats2bfloat162_rn(__fmul_rn(v.x, inverse), __fmul_rn(v.y, inverse));
+    const float2 z = __bfloat1622float2(unit);
+    normalized[base + col] = __floats2bfloat162_rn(__fmul_rn(z.x, w.x), __fmul_rn(z.y, w.y));
+  }
+}
 
 // Index by the exact bits of the rounded gate. Compute the same BF16 SiLU
 // as the unfused path, including the intermediate activation round.
@@ -259,6 +311,19 @@ using Device = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 
 }  // namespace
 
+extern "C" int apxinf_planar_swiglu_residual_rms(const void* a, const void* b, const void* weight,
+    void* residual, void* normalized, int rows, float eps, cudaStream_t stream) {
+  if (!supported_rows(rows) || !stream || eps != 1.0e-6f || !aligned(a, 4) ||
+      !aligned(b, 4) || !aligned(weight, 4) || !aligned(residual, 4) || !aligned(normalized, 4)) {
+    return cudaErrorInvalidValue;
+  }
+  using Pair = __nv_bfloat162;
+  rounded_residual_rms<<<rows, kRmsThreads, 0, stream>>>(static_cast<const Pair*>(a),
+      static_cast<const Pair*>(b), static_cast<const Pair*>(weight), static_cast<Pair*>(residual),
+      static_cast<Pair*>(normalized), eps);
+  return cudaGetLastError();
+}
+
 extern "C" int apxinf_planar_swiglu_prepare_lut(unsigned short* lut, cudaStream_t stream) {
   if (!stream || !aligned(lut, 128)) return cudaErrorInvalidValue;
   fill_lut<<<256, 256, 0, stream>>>(lut);
@@ -288,7 +353,7 @@ extern "C" int apxinf_planar_swiglu_pair(const void* input, const void* pair, vo
   Device operation;
   result = operation.initialize(args, nullptr, stream);
   if (result != cutlass::Status::kSuccess) return status(result);
-  return status(operation.run(stream));
+  return status(operation.run(stream, nullptr, /*launch_with_pdl=*/true));
 }
 
 }  // namespace apxinf::cuda_new::planar_swiglu

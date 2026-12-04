@@ -205,6 +205,36 @@ struct CompactMainloop {
                            KTileIterator kt, int k_tiles) {
     auto [unused_k_tiles, part_a, unused_part_b, dst_a, dst_b, mask_a, mask_b] = inputs;
     auto src_a = part_a(_, get<0>(cta) / size(typename TiledMma::AtomThrID{}), _, get<3>(cta));
+    {
+      // The kernel calls load with at most Stages tiles on its first prologue.
+      // Each barrier still expects both transfers: B alone cannot release MMA.
+      if (state.count() == 0 && k_tiles > 0 && k_tiles <= MainloopPipeline::Stages) {
+        auto a_state = state;
+        auto a_kt = kt;
+        CUTLASS_PRAGMA_NO_UNROLL
+        for (int i = 0; i < k_tiles; ++i) {
+          pipeline.producer_acquire(state, pipeline.producer_try_acquire(state));
+          if (cute::elect_one_sync()) {
+            issue_packed_b(dst_b(_, state.index()), pipeline.producer_get_barrier(state),
+                           mask_b, int(get<1>(cta)), int(*kt));
+          }
+          ++state;
+          ++kt;
+        }
+        cudaGridDependencySynchronize();
+        CUTLASS_PRAGMA_NO_UNROLL
+        for (int i = 0; i < k_tiles; ++i) {
+          if (cute::elect_one_sync()) {
+            copy(tma_a_->with(*pipeline.producer_get_barrier(a_state), mask_a),
+                 src_a(_, *a_kt), dst_a(_, a_state.index()));
+          }
+          ++a_state;
+          ++a_kt;
+        }
+        return cute::make_tuple(state, kt);
+      }
+      if (state.count() == 0) cudaGridDependencySynchronize();
+    }
     auto token = pipeline.producer_try_acquire(state);
     CUTLASS_PRAGMA_NO_UNROLL
     while (k_tiles > 0) {

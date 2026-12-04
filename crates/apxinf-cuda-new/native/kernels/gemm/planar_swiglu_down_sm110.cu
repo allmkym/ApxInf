@@ -83,7 +83,8 @@ extern "C" int apxinf_planar_swiglu_down_enqueue(void* handle, cudaStream_t stre
   const cudaError_t cuda = cudaGetDevice(&device);
   if (cuda != cudaSuccess) return cuda;
   if (device != plan->device) return cudaErrorInvalidDevice;
-  return status(Device::run(plan->params, stream));
+  // Its first load prologue can fetch immutable weights before the producer completes.
+  return status(Device::run(plan->params, stream, nullptr, /*launch_with_pdl=*/true));
 }
 
 extern "C" void apxinf_planar_swiglu_down_destroy(void* handle) {

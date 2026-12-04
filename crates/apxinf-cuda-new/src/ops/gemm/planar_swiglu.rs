@@ -20,6 +20,16 @@ const INNER: usize = 9728;
 #[cfg(apxinf_segmented_attention_sm110)]
 unsafe extern "C" {
     fn apxinf_planar_swiglu_prepare_lut(table: *mut u16, stream: raw::cudaStream_t) -> i32;
+    fn apxinf_planar_swiglu_residual_rms(
+        a: *const c_void,
+        b: *const c_void,
+        weight: *const c_void,
+        residual: *mut c_void,
+        normalized: *mut c_void,
+        rows: i32,
+        eps: f32,
+        stream: raw::cudaStream_t,
+    ) -> i32;
     fn apxinf_planar_swiglu_pair(
         input: *const c_void,
         weight: *const c_void,
@@ -265,6 +275,55 @@ impl PlanarSwiGlu {
         {
             let _ = ctx;
             Ok(None)
+        }
+    }
+
+    /// Run rounded residual addition, weighted RMSNorm and both planar projections.
+    /// Returns the BF16 residual and down-projection output.
+    pub fn run_residual_rms(
+        &self,
+        ctx: &CudaContext,
+        a: &Tensor,
+        b: &Tensor,
+        norm_weight: &Tensor,
+        eps: f32,
+        weights: &PlanarSwiGluWeights,
+    ) -> Result<(Tensor, Tensor)> {
+        #[cfg(apxinf_segmented_attention_sm110)]
+        {
+            let &[rows, HIDDEN] = a.shape().dims() else {
+                return Err(Error::Other("planar SwiGLU residual requires [rows,2560]".into()));
+            };
+            if !Self::supports_device(ctx) || !Self::supports_rows(rows) || eps != 1.0e-6
+                || b.shape() != a.shape() || norm_weight.shape().dims() != [HIDDEN]
+                || [a, b, norm_weight].iter().any(|t| t.dtype() != DType::BF16)
+            {
+                return Err(Error::Other("unsupported planar SwiGLU residual arguments".into()));
+            }
+            let stream = ctx.stream();
+            workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
+            let residual = ctx.allocate_output(a.shape().clone(), DType::BF16)?;
+            let normalized = ctx.allocate_output(a.shape().clone(), DType::BF16)?;
+            let buffer = |t| CudaBuffer::from_tensor(t).map_err(Error::Cuda);
+            let [a, b, w, r, n] = [buffer(a)?, buffer(b)?, buffer(norm_weight)?,
+                buffer(&residual)?, buffer(&normalized)?];
+            for buffer in [&a, &b, &w, &r, &n] {
+                if buffer.device() != ctx.device_id() || buffer.ptr() as usize % 4 != 0 {
+                    return Err(Error::Other("invalid residual RMSNorm buffer device or alignment".into()));
+                }
+                workspace::retain_buffer(&buffer.retained_for_execution());
+            }
+            stream.with_current_device(|| unsafe {
+                check(apxinf_planar_swiglu_residual_rms(a.ptr(), b.ptr(), w.ptr(), r.ptr(), n.ptr(),
+                    rows as i32, eps, stream.handle()), "residual RMSNorm")
+            }).map_err(Error::Cuda)?;
+            let output = self.run(ctx, &normalized, weights)?;
+            Ok((residual, output))
+        }
+        #[cfg(not(apxinf_segmented_attention_sm110))]
+        {
+            let _ = (ctx, a, b, norm_weight, eps, weights);
+            Err(Error::Other("planar SwiGLU is unavailable for this build".into()))
         }
     }
 

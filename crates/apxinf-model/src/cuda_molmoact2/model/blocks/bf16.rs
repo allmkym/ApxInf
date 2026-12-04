@@ -1218,20 +1218,29 @@ impl Bf16Blocks {
             }
             self.prefill_attention(&q_out, &k_out, &v, prep, &attn)?;
             let o = self.linear(&attn.reshape(dims(&[tokens, t.heads * t.head_dim]))?, &blk.attn_out)?;
-            let x1 = self.add(&x, &o)?;
-            let n = self.rms(&x1, &blk.ff_norm, t.eps, prep)?;
-            let dense = |weights: &DenseVlmMlp| -> Result<Tensor> {
+            let separate = || -> Result<_> {
+                let residual = self.add(&x, &o)?;
+                let normalized = self.rms(&residual, &blk.ff_norm, t.eps, prep)?;
+                Ok((residual, normalized))
+            };
+            let dense = |weights: &DenseVlmMlp| -> Result<_> {
+                let (residual, n) = separate()?;
                 let gate = self.linear(&n, &weights.gate)?;
                 let up = self.linear(&n, &weights.up)?;
-                self.linear(&silu_mul(&self.ctx, &gate, &up)?, &weights.down)
+                Ok((residual, self.linear(&silu_mul(&self.ctx, &gate, &up)?, &weights.down)?))
             };
-            let m = match &blk.mlp {
+            let (x1, m) = match &blk.mlp {
                 VlmMlp::Dense(weights) => dense(weights)?,
                 VlmMlp::Planar(weights) if prep.planar_vlm_blocks > 0 => {
                     let op = self.weights.vlm_planar.as_ref().ok_or_else(|| {
                         Error::Other("MolmoAct2 VLM: missing planar SwiGLU operator".into())
                     })?;
-                    op.run(&self.ctx, &n, weights)?
+                    if t.eps == 1.0e-6 {
+                        op.run_residual_rms(&self.ctx, &x, &o, &blk.ff_norm, t.eps, weights)?
+                    } else {
+                        let (residual, n) = separate()?;
+                        (residual, op.run(&self.ctx, &n, weights)?)
+                    }
                 }
                 VlmMlp::Planar(_) => {
                     let weights = prep.dense_vlm_fallback.as_ref()
