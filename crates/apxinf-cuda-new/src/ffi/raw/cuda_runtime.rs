@@ -176,8 +176,17 @@ pub fn check_cuda(err: cudaError_t) -> std::result::Result<(), String> {
 
 pub type cudaGraph_t = *mut c_void;
 pub type cudaGraphExec_t = *mut c_void;
+pub type cudaGraphNode_t = *mut c_void;
 
 extern "C" {
+    pub fn cudaGraphCreate(graph: *mut cudaGraph_t, flags: u32) -> cudaError_t;
+    pub fn cudaGraphAddChildGraphNode(
+        node: *mut cudaGraphNode_t,
+        graph: cudaGraph_t,
+        dependencies: *const cudaGraphNode_t,
+        dependency_count: usize,
+        child: cudaGraph_t,
+    ) -> cudaError_t;
     pub fn cudaGraphInstantiate(
         pGraphExec: *mut cudaGraphExec_t,
         graph: cudaGraph_t,

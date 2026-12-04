@@ -88,8 +88,12 @@ pub(in crate::cuda_molmoact2) struct Prepared {
     has_padding: bool,
 }
 
-#[cfg(test)]
 impl Prepared {
+    pub(in crate::cuda_molmoact2::model) fn supports_segmented_graph(&self) -> bool {
+        self.grouped_prefill
+    }
+
+    #[cfg(test)]
     pub fn vlm_ffn_selection(&self) -> (usize, usize) {
         let unpacked = self.dense_vlm_fallback.as_ref()
             .map_or(0, |layers| layers.iter().flatten().count());
@@ -223,6 +227,21 @@ mod expert {
     pub(in crate::cuda_molmoact2) struct ExpertContext {
         pub layers: Vec<(Tensor, Tensor)>,
         indexed: bool,
+    }
+
+    impl ExpertContext {
+        pub fn with_capacity(layers: usize) -> Self {
+            Self { layers: Vec::with_capacity(layers), indexed: false }
+        }
+
+        pub fn append(&mut self, other: Self) -> Result<()> {
+            if !self.layers.is_empty() && self.indexed != other.indexed {
+                return Err(Error::Other("MolmoAct2 graph: expert groups disagree on context layout".into()));
+            }
+            self.indexed = other.indexed;
+            self.layers.extend(other.layers);
+            Ok(())
+        }
     }
 
     impl Bf16Blocks {
@@ -407,6 +426,10 @@ mod expert {
             if kv.len() != self.weights.expert.blocks.len() {
                 return Err(Error::Other(format!("MolmoAct2 expert: {} K/V layers for {} blocks", kv.len(), self.weights.expert.blocks.len())));
             }
+            self.expert_context_range(kv, rows)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_context_range(&self, kv: &[LayerKv], rows: &ContextRows) -> Result<ExpertContext> {
             let indexed = self.short_cross.is_some() && kv.first().is_some_and(|layer| {
                 supports_indexed_context(&self.ctx, layer.key.shape().dims()[0], rows.count)
             });
@@ -547,17 +570,39 @@ mod expert {
             cache: &ExpertCache,
             context: &ExpertContext,
         ) -> Result<Tensor> {
-            let w = &self.weights.expert;
-            let mut x = self.linear(trajectory, &w.action_embed)?;
-            let mut prepared_input = None;
+            let hidden = self.expert_embed(trajectory)?;
+            let (hidden, modulation) = self.expert_velocity_range(hidden, None, 0, step, cache, context)?;
+            self.expert_finish_velocity(&hidden, modulation, step, cache)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_embed(&self, trajectory: &Tensor) -> Result<Tensor> {
+            self.linear(trajectory, &self.weights.expert.action_embed)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_velocity_range(
+            &self,
+            mut x: Tensor,
+            mut prepared_input: Option<Tensor>,
+            first: usize,
+            step: usize,
+            cache: &ExpertCache,
+            context: &ExpertContext,
+        ) -> Result<(Tensor, Option<Tensor>)> {
             let short_cross = self.short_cross.as_ref().filter(|_| context.indexed);
-            for (i, ctx_layer) in context.layers.iter().enumerate() {
-                (x, prepared_input) = self.expert_block(i, &x, step, cache, ctx_layer, short_cross, prepared_input)?;
+            for (offset, ctx_layer) in context.layers.iter().enumerate() {
+                (x, prepared_input) = self.expert_block(first + offset, &x, step, cache, ctx_layer, short_cross, prepared_input)?;
             }
+            Ok((x, prepared_input))
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_finish_velocity(
+            &self, x: &Tensor, prepared_input: Option<Tensor>, step: usize, cache: &ExpertCache,
+        ) -> Result<Tensor> {
+            let w = &self.weights.expert;
             let h = match prepared_input {
                 Some(h) => h,
                 None => {
-                    let n = self.expert_rms(&x, EXPERT_NORM_EPS)?;
+                    let n = self.expert_rms(x, EXPERT_NORM_EPS)?;
                     let (scale, shift) = self.expert_input_modulation(w.blocks.len(), step, cache)?;
                     self.modulate(&n, &scale, &shift)?
                 }
@@ -569,17 +614,29 @@ mod expert {
         /// zeroed first): `t_i = i / steps`, `x <- bf16(x + bf16(dt * v))`, velocity masked on the padded
         /// dimensions. Returns the normalized padded actions, BF16 `[rows, max_action_dim]`.
         pub fn expert_flow(&self, noise: &Tensor, cache: &ExpertCache, context: &ExpertContext) -> Result<Tensor> {
+            let trajectory = self.expert_mask_noise(noise, cache)?;
+            self.expert_flow_from(trajectory, 0, cache, context)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_mask_noise(&self, noise: &Tensor, cache: &ExpertCache) -> Result<Tensor> {
             let ex = &self.cfg.expert;
             if noise.dtype() != DType::BF16 || noise.shape().dims() != [cache.rows, ex.max_action_dim] {
                 return Err(Error::Other(format!("MolmoAct2 flow: noise must be BF16 [{}, {}]", cache.rows, ex.max_action_dim)));
             }
+            self.mul(noise, &cache.action_mask)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_update_trajectory(&self, trajectory: &Tensor, velocity: &Tensor, cache: &ExpertCache) -> Result<Tensor> {
             let dt = (1.0f64 / cache.steps as f64) as f32;
-            let mut trajectory = self.mul(noise, &cache.action_mask)?;
-            for step in 0..cache.steps {
-                let velocity = self.mul(&self.expert_velocity(&trajectory, step, cache, context)?, &cache.action_mask)?;
-                let delta = self.bf(velocity.shape().dims())?;
-                elementwise_scale(&self.ctx, &velocity, &delta, dt)?;
-                trajectory = self.add(&trajectory, &delta)?;
+            let velocity = self.mul(velocity, &cache.action_mask)?;
+            let delta = self.bf(velocity.shape().dims())?;
+            elementwise_scale(&self.ctx, &velocity, &delta, dt)?;
+            self.add(trajectory, &delta)
+        }
+
+        pub(in crate::cuda_molmoact2::model) fn expert_flow_from(&self, mut trajectory: Tensor, first_step: usize, cache: &ExpertCache, context: &ExpertContext) -> Result<Tensor> {
+            for step in first_step..cache.steps {
+                trajectory = self.expert_update_trajectory(&trajectory, &self.expert_velocity(&trajectory, step, cache, context)?, cache)?;
             }
             Ok(trajectory)
         }
@@ -1134,14 +1191,16 @@ impl Bf16Blocks {
         Ok(())
     }
 
-    fn prefill(&self, mut x: Tensor, prep: &Prepared) -> Result<Vec<LayerKv>> {
+    pub(in crate::cuda_molmoact2::model) fn prefill_range(&self, mut x: Tensor, prep: &Prepared, layers: Range<usize>) -> Result<(Tensor, Vec<LayerKv>)> {
         let t = &self.cfg.text;
         let tokens = prep.tokens;
-        let mut kv = Vec::with_capacity(t.layers);
+        let mut kv = Vec::with_capacity(layers.len());
         let (last, preceding) = self.weights.blocks.split_last().ok_or_else(|| {
             Error::Other("MolmoAct2 prefill: missing final VLM block".into())
         })?;
-        for (i, blk) in preceding.iter().enumerate() {
+        let include_last = layers.end == self.weights.blocks.len();
+        for i in layers.start..layers.end.min(preceding.len()) {
+            let blk = &preceding[i];
             let h = self.rms(&x, &blk.attn_norm, t.eps, prep)?;
             let q = self.linear(&h, &blk.q)?.reshape(dims(&[tokens, t.heads, t.head_dim]))?;
             let k = self.linear(&h, &blk.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
@@ -1185,21 +1244,27 @@ impl Bf16Blocks {
             x = self.add(&x1, &m)?;
             kv.push(LayerKv { key: k_out, value: v });
         }
-        // The action expert consumes the final block's K/V, not its output hidden state.
-        // The cache is formed before attention and the MLP; neither can affect these tensors.
-        let h = self.rms(&x, &last.attn_norm, t.eps, prep)?;
-        let k = self.linear(&h, &last.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
-        let v = self.linear(&h, &last.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
-        let key = self.qk_norm_rope(&k, &last.k_norm, Qk::Key, prep)?;
-        kv.push(LayerKv { key, value: v });
-        Ok(kv)
+        if include_last {
+            // The action expert consumes the final block's K/V, formed before attention and the MLP.
+            let h = self.rms(&x, &last.attn_norm, t.eps, prep)?;
+            let k = self.linear(&h, &last.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
+            let v = self.linear(&h, &last.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
+            let key = self.qk_norm_rope(&k, &last.k_norm, Qk::Key, prep)?;
+            kv.push(LayerKv { key, value: v });
+        }
+        Ok((x, kv))
+    }
+
+    pub(in crate::cuda_molmoact2::model) fn encode_prefix(&self, rgb: &CudaBuffer, prep: &Prepared) -> Result<Tensor> {
+        let selected = self.vision(rgb)?;
+        let connector = self.connector(&selected, prep)?;
+        self.embed(&connector, prep)
     }
 
     /// Vision encoder -> pooling connector -> embedding merge -> 36-layer prefill.
     pub fn encode(&self, rgb: &CudaBuffer, prep: &Prepared) -> Result<Vec<LayerKv>> {
-        let selected = self.vision(rgb)?;
-        let connector = self.connector(&selected, prep)?;
-        let x = self.embed(&connector, prep)?;
-        self.prefill(x, prep)
+        let x = self.encode_prefix(rgb, prep)?;
+        let (_, kv) = self.prefill_range(x, prep, 0..self.weights.blocks.len())?;
+        Ok(kv)
     }
 }

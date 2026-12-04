@@ -17,7 +17,7 @@ camera resize, see below).
 | --- | --- |
 | Checkpoint | `allenai/MolmoAct2-LIBERO`, revision `0d24a92bd1faf321ef497c3bbd5681af97c65aa2`, read in place |
 | Official reference code | `allenai/lerobot` (MolmoAct2 policy), revision `28b4f721f931aab554cb176412223f098023705f` |
-| Backend / dtype | CUDA, BF16, batch 1; whole-model CUDA Graph by default, prepared eager execution selectable (see *Execution and lifecycle*) |
+| Backend / dtype | CUDA, BF16, batch 1; CUDA Graph by default, prepared eager execution selectable (see *Execution and lifecycle*) |
 | Observation | Two cameras, one 378×378 crop each: `observation.images.image`, then `observation.images.wrist_image`; 8-D robot state; task text |
 | Sampling | Ten forward Euler steps, `t_i = i/10`, `dt = 0.1`; initial noise `[1, 10, 32]` |
 | Model output | Normalized padded actions, FP32 `[10, 32]` (dimensions 7..31 are exactly zero) |
@@ -135,19 +135,22 @@ observation, so no state of a previous observation survives a call.
 
 ## Execution and lifecycle
 
-Three paths share one traversal function (`MolmoAct2Model::forward`), so the
-model math exists once. They differ in what is prepared and kept:
+The eager and whole-model graph paths use `MolmoAct2Model::forward`. Segmented graph
+capture uses the same VLM blocks, context adapter and Euler arithmetic in child graphs.
 
 | Path | What is kept between requests | How it runs | Where it is used |
 | --- | --- | --- | --- |
 | **Raw eager** (`ModelRunner::run`, internal) | nothing: every request creates and destroys its own native GEMM/attention executions; no `ExecutionSession`, one synchronization per GEMM | host-enqueued, unprepared | the tuning pre-run and the reference of the maintained test; **not** an execution mode of `infer` |
 | **Prepared eager** (`execution="eager"` / `ExecutionPolicy::Eager`; also the fallback of `PreferGraph`) | a plan: stable input/output buffers, an `ExecutionSession` workspace arena and the prepared native executions | the same traversal enqueued from the host on every request, no capture, one synchronization at the end | the public eager path |
-| **Prepared graph** (default `PreferGraph`, or `RequireGraph`) | the same plan plus one captured whole-model graph (uploaded uint8 images → F32 output) | one replay per request | the public default path |
+| **Prepared graph** (default `PreferGraph`, or `RequireGraph`) | stable input/output buffers and the captured graph with its retained workspaces and prepared executions | one replay per request | the public default path |
 
-* The graph is a single graph, not Vision/Language/Action segments. Intermediates
-  live in a pre-sized workspace arena owned by the plan; no device allocation takes
-  place while it replays. If capture fails, `PreferGraph` falls back to the
-  prepared-eager plan and reports the reason.
+* The admitted SM110 profiles use a parent CUDA Graph with a vision and embedding
+  prefix, twelve three-layer VLM children, twelve three-layer first-step expert
+  children, and a tail for the first Euler update, the remaining steps and output.
+  Each child has a private workspace. The expert children consume K/V as the
+  corresponding VLM groups complete. Other profiles and failed segmented captures
+  use whole-model capture. If whole-model capture fails, `PreferGraph` uses
+  prepared eager and reports the reason.
 * A plan is built from a sample request. Its sizing probe starts at 256 MiB and
   retries up to 3 GiB only on arena slice exhaustion, not on CUDA allocation or
   execution errors. The stream is drained before a failed probe is discarded.
