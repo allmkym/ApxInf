@@ -1,4 +1,4 @@
-//! Lossless BF16 warp records for the fixed packed SwiGLU provider.
+//! Lossless BF16 warp records shared by fixed-geometry packed projections.
 const LANES: usize = 32;
 const WORDS_PER_RECORD: usize = 96;
 const RAW: u32 = 1 << 31;
@@ -11,6 +11,7 @@ type Fragment = [[u16; 8]; LANES];
 pub(super) enum Layout<'a> {
     GateUp { gate: &'a [u16], up: &'a [u16] },
     Down { weight: &'a [u16] },
+    Qkv { weight: &'a [u16] },
 }
 
 impl Layout<'_> {
@@ -18,6 +19,7 @@ impl Layout<'_> {
         match self {
             Self::GateUp { gate, up } => gate.len() == 3072 * 768 && up.len() == gate.len(),
             Self::Down { weight } => weight.len() == 768 * 3072,
+            Self::Qkv { weight } => weight.len() == 2304 * 768,
         }
     }
 
@@ -25,6 +27,7 @@ impl Layout<'_> {
         match self {
             Self::GateUp { .. } => 96 * 48 * 4,
             Self::Down { .. } => 3 * 24 * 64 * 2,
+            Self::Qkv { .. } => 72 * 48 * 2,
         }
     }
 
@@ -33,6 +36,12 @@ impl Layout<'_> {
             Self::GateUp { gate, up } => {
                 let (tile, kt, warp) = (record / (48 * 4), record / 4 % 48, record % 4);
                 (tile * 32 + warp * 8, kt * 16, 0, 768, [gate, up])
+            }
+            Self::Qkv { weight } => {
+                // Checkpoint rows are [Q | K | V]. Each CTA owns 32 columns,
+                // and each warp owns two adjacent N8 fragments.
+                let (tile, kt, warp) = (record / (48 * 2), record / 2 % 48, record % 2);
+                (tile * 32 + warp * 16, kt * 16, 8, 768, [weight; 2])
             }
             Self::Down { weight } => {
                 let (tile, kt, warp) = (record / (64 * 2), record / 2 % 64, record % 2);
@@ -185,6 +194,35 @@ mod tests {
             }
         }
         check_tail(&stream, layout.records(), raw);
+    }
+
+    #[test]
+    fn qkv_round_trip_in_projection_and_lane_order() {
+        let weight = input(2304, 768, 5);
+        let layout = Layout::Qkv { weight: &weight };
+        let records = layout.records();
+        let stream = pack(layout).unwrap();
+        let mut raw = 0;
+        let mut seen = vec![false; weight.len()];
+        for record in 0..records {
+            check_index(&stream, record, &mut raw);
+            let cta = record / 96;
+            let projection = cta / 24;
+            let column = (cta % 24) * 32 + (record % 2) * 16;
+            let depth = (record % 96) / 2 * 16;
+            for lane in 0..LANES {
+                let words = decode(&stream, records, record, lane);
+                for (i, value) in words.into_iter().enumerate() {
+                    let n = projection * 768 + column + lane / 4 + (i / 4) * 8;
+                    let k = depth + (i % 4 / 2) * 8 + (lane % 4) * 2 + i % 2;
+                    let offset = n * 768 + k;
+                    assert!(!std::mem::replace(&mut seen[offset], true));
+                    assert_eq!(value, weight[offset]);
+                }
+            }
+        }
+        assert!(seen.into_iter().all(|address| address));
+        check_tail(&stream, records, raw);
     }
 
     fn check_index(stream: &[u32], rec: usize, raw: &mut usize) {

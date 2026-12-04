@@ -6,7 +6,10 @@
 //!   order to the `(c, dy, dx)` order of the existing GPU patchify kernel (pure K permutation);
 //! * the two embedding tables are concatenated into one `[vocab + additional, hidden]` table.
 use super::host::{self, Collected};
-use crate::cuda_molmoact2::backend::{ops::gemm::packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights}, CudaContext};
+use crate::cuda_molmoact2::backend::{
+    ops::gemm::{packed_qkv::PackedQkv, packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights}},
+    CudaContext,
+};
 use crate::cuda_molmoact2::config::MolmoAct2Config;
 use apxinf_core::{DType, Error, Result, Tensor};
 use std::{collections::BTreeMap, path::Path};
@@ -64,16 +67,18 @@ pub(in crate::cuda_molmoact2) struct LmBlock {
 }
 
 pub(in crate::cuda_molmoact2) struct ExpertBlock {
-    /// Self-attention Q/K/V projections: the checkpoint's fused `qkv` rows split into thirds.
-    pub self_q: Linear,
-    pub self_k: Linear,
-    pub self_v: Linear,
+    pub self_qkv: ExpertQkv,
     pub self_out: Linear,
     pub cross_q: Linear,
     pub cross_out: Linear,
     pub mlp: ExpertMlp,
     /// `[hidden, 9 * hidden]`: (shift, scale, gate) for the self, cross and MLP sub-layers.
     pub modulation: Linear,
+}
+
+pub(in crate::cuda_molmoact2) enum ExpertQkv {
+    Dense { q: Linear, k: Linear, v: Linear },
+    Packed { weight: PackedQkv, bias: Tensor },
 }
 
 pub(in crate::cuda_molmoact2) enum ExpertMlp {
@@ -127,7 +132,7 @@ fn put_linear(c: &mut Collected, key: String, host_weight: Tensor, device: usize
 
 fn ingest(
     c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
-    device: usize, pack_expert_mlp: bool,
+    device: usize, pack_expert_mlp: bool, pack_expert_qkv: bool,
 ) -> Result<()> {
     if host::is_skipped(name) {
         return Ok(());
@@ -167,6 +172,8 @@ fn ingest(
         // `x, gate = ff_proj(h).chunk(2)`: the first half is multiplied by act(second half).
         put_linear(c, format!("{prefix}ff_up.weight"), host::row_slice(&b, 0, i)?, device)?;
         put_linear(c, format!("{prefix}ff_gate.weight"), host::row_slice(&b, i, 2 * i)?, device)?;
+    } else if pack_expert_qkv && (name.ends_with("self_attn.qkv.weight") || name.ends_with("self_attn.qkv.bias")) {
+        c.insert(name.to_owned(), b)?;
     } else if let Some(prefix) = name.strip_suffix("self_attn.qkv.weight") {
         // Expert self-attention: `qkv(x).view(B, T, 3, heads, head_dim)`, i.e. rows are [Q | K | V].
         let h = cfg.expert.hidden;
@@ -203,19 +210,50 @@ fn ingest(
     Ok(())
 }
 
+fn load_expert_qkv(c: &mut Collected, prefix: &str, width: usize, ctx: &CudaContext) -> Result<ExpertQkv> {
+    let device = ctx.device_id();
+    let weight_key = format!("{prefix}.qkv.weight");
+    let bias_key = format!("{prefix}.qkv.bias");
+    let weight = c.tensors.contains_key(&weight_key)
+        .then(|| c.take(&weight_key, &[3 * width, width])).transpose()?;
+    let bias = c.tensors.contains_key(&bias_key)
+        .then(|| c.take(&bias_key, &[3 * width])).transpose()?;
+    if let (Some(weight), Some(bias)) = (&weight, &bias) {
+        if let Some(weight) = PackedQkv::try_pack(ctx, weight)? {
+            return Ok(ExpertQkv::Packed { weight, bias: upload(bias, device)? });
+        }
+    }
+    let mut dense = |part: &str, index: usize| -> Result<Linear> {
+        let start = index * width;
+        let end = start + width;
+        let weight = match &weight {
+            Some(w) => upload(&host::transpose(&host::row_slice(w, start, end)?)?, device)?,
+            None => c.take(&format!("{prefix}.{part}.weight"), &[width, width])?,
+        };
+        let bias = match &bias {
+            Some(b) => upload(&host::slice_1d(b, start, end)?, device)?,
+            None => c.take(&format!("{prefix}.{part}.bias"), &[width])?,
+        };
+        Ok(Linear { weight, bias: Some(bias) })
+    };
+    Ok(ExpertQkv::Dense { q: dense("q", 0)?, k: dense("k", 1)?, v: dense("v", 2)? })
+}
+
 impl Bf16Weights {
     pub fn load(dir: &Path, cfg: &MolmoAct2Config, ctx: &CudaContext) -> Result<Self> {
         let device = ctx.device_id();
         let ex = &cfg.expert;
         let packed_mlp = PackedSwiGlu::supports(ctx, ex.max_action_horizon, ex.hidden, ex.mlp_inner)
             .then(|| PackedSwiGlu::new(ctx)).transpose()?;
+        let pack_expert_qkv = PackedQkv::supports(ctx, ex.max_action_horizon, ex.heads, ex.head_dim)
+            && ex.hidden == 768;
         let mut c = Collected {
             tensors: BTreeMap::new(),
             inv_freq: None,
         };
         apxinf_loader::safetensors::visit_native_shards(dir, |e| bad(e), |tensors| {
             for (name, tensor) in tensors {
-                ingest(&mut c, &name, &tensor, cfg, device, packed_mlp.is_some())?;
+                ingest(&mut c, &name, &tensor, cfg, device, packed_mlp.is_some(), pack_expert_qkv)?;
             }
             Ok(())
         })?;
@@ -329,10 +367,9 @@ impl Bf16Weights {
                     up: linear(&mut c, &up, inner, h, true)?,
                     down: linear(&mut c, &down, h, inner, true)? }
             };
+            let self_qkv = load_expert_qkv(&mut c, &format!("{p}.self_attn"), h, ctx)?;
             expert_blocks.push(ExpertBlock {
-                self_q: linear(&mut c, &format!("{p}.self_attn.q"), h, h, true)?,
-                self_k: linear(&mut c, &format!("{p}.self_attn.k"), h, h, true)?,
-                self_v: linear(&mut c, &format!("{p}.self_attn.v"), h, h, true)?,
+                self_qkv,
                 self_out: linear(&mut c, &format!("{p}.self_attn.out_proj"), h, h, true)?,
                 cross_q: linear(&mut c, &format!("{p}.cross_attn.q_proj"), h, h, true)?,
                 cross_out: linear(&mut c, &format!("{p}.cross_attn.out_proj"), h, h, true)?,
@@ -379,7 +416,7 @@ mod tests {
                 let tensor = Tensor::from_raw(shape.clone().into(), dtype, apxinf_core::Device::Cpu, vec![]).unwrap();
                 let name = if shape.len() == 1 { "model.transformer.rotary_emb.inv_freq" } else { "linear.weight" };
                 let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
-                let error = ingest(&mut collected, name, &tensor, &cfg, 0, false).unwrap_err();
+                let error = ingest(&mut collected, name, &tensor, &cfg, 0, false, false).unwrap_err();
                 assert_eq!(error.to_string(), format!("MolmoAct2 weights: {name}: empty tensor with shape {shape:?}"));
                 assert!(collected.tensors.is_empty() && collected.inv_freq.is_none());
             }
@@ -399,7 +436,7 @@ mod tests {
         ] {
             for scalar in &scalars {
                 let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
-                let error = ingest(&mut collected, name, scalar, &cfg, 0, false).unwrap_err();
+                let error = ingest(&mut collected, name, scalar, &cfg, 0, false, false).unwrap_err();
                 let Error::Other(message) = error else {
                     panic!("expected a weight format error, got {error}");
                 };

@@ -461,6 +461,10 @@ mod tests {
                 matches!(&block.mlp, crate::cuda_molmoact2::weights::ExpertMlp::Packed { .. })
             }).count();
             eprintln!("MolmoAct2 packed Expert FFN blocks: {packed}/{}", cfg.expert.layers);
+            let packed_qkv = weights.expert.blocks.iter().filter(|block| {
+                matches!(&block.self_qkv, crate::cuda_molmoact2::weights::ExpertQkv::Packed { .. })
+            }).count();
+            eprintln!("MolmoAct2 packed Expert QKV blocks: {packed_qkv}/{}", cfg.expert.layers);
             let gemm = GemmPolicy { online_tune: false, ..Default::default() };
             let attention = AttentionPolicy { online_tune: false, ..Default::default() };
             // The `Eager` policy: `infer` is prepared eager. Graph plans are built explicitly with `prepare_for`.

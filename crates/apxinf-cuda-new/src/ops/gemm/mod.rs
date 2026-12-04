@@ -10,6 +10,9 @@ mod gemm_swiglu;
 mod gemv;
 pub(crate) mod nvfp4_scales;
 mod observer;
+#[cfg(any(apxinf_segmented_attention_sm110, test))]
+mod packed_bf16_layout;
+pub mod packed_qkv;
 pub mod packed_swiglu;
 mod weight;
 pub use weight::{OutputMajorSlot, RepackedWeight};

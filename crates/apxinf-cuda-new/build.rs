@@ -529,6 +529,7 @@ fn main() {
             sm110_sources.extend([
                 native.join("adapters/attention/providers/segmented_sm110.cu"),
                 native.join("adapters/gemm/packed_swiglu_sm110.cu"),
+                native.join("adapters/gemm/packed_qkv_sm110.cu"),
                 native.join("kernels/custom/gdn_bf16_prefill_prologue.cu"),
                 native.join("adapters/gdn/providers/bf16_prefill_sm110.cu"),
                 native.join("kernels/flashinfer_gdn/gdn_bf16_prefill_sm110_launch.cu"),

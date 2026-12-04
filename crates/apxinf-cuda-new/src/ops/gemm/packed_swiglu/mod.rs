@@ -1,8 +1,8 @@
 //! Fixed BF16 biased SwiGLU with down projection and a residual/RMS epilogue.
 //! The N8-major activation and FP32 down planes stay private to the operator.
 //! Unsupported devices use the caller's ordinary GEMMs.
-#[cfg(any(apxinf_segmented_attention_sm110, test))]
-mod layout;
+#[cfg(apxinf_segmented_attention_sm110)]
+use super::packed_bf16_layout as layout;
 
 use apxinf_core::{Error, Result, Tensor};
 

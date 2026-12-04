@@ -452,12 +452,20 @@ mod expert {
                     self.modulate(&n, &scale, &shift)?
                 }
             };
-            let q = self.expert_rms(&per_head(&self.linear(&h, &blk.self_q)?)?, ex.qk_norm_eps)?;
-            let k = self.expert_rms(&per_head(&self.linear(&h, &blk.self_k)?)?, ex.qk_norm_eps)?;
-            let v = self.linear(&h, &blk.self_v)?;
-            let q = self.expert_rope(&q, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
-            let k = self.expert_rope(&k, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
-            let attn = attention(&q, &k, &v.reshape(dims(&[1, rows, heads, hd]))?)?;
+            use crate::cuda_molmoact2::weights::ExpertQkv;
+            let attn = match &blk.self_qkv {
+                ExpertQkv::Packed { weight, bias } => weight.run(
+                    &self.ctx, &h, bias, &cache.rope_cos, &cache.rope_sin, ex.qk_norm_eps,
+                )?,
+                ExpertQkv::Dense { q, k, v } => {
+                    let q = self.expert_rms(&per_head(&self.linear(&h, q)?)?, ex.qk_norm_eps)?;
+                    let k = self.expert_rms(&per_head(&self.linear(&h, k)?)?, ex.qk_norm_eps)?;
+                    let v = self.linear(&h, v)?;
+                    let q = self.expert_rope(&q, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
+                    let k = self.expert_rope(&k, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
+                    attention(&q, &k, &v.reshape(dims(&[1, rows, heads, hd]))?)?
+                }
+            };
             let x1 = self.gated_residual(x, &self.linear(&attn, &blk.self_out)?, &self.residual_style(m, step, 0)?)?;
 
             // cross-attention over this layer's context; the queries are normalised, the keys already are.

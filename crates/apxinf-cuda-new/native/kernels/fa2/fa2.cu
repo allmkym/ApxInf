@@ -12,6 +12,7 @@
 #include "flash_attn/flash.h"
 #include "flash_attn/namespace_config.h"
 #include "short_kv_bf16.cuh"
+#include "short_self_rms_rope_bf16.cuh"
 
 namespace FLASH_NAMESPACE {
 
@@ -79,7 +80,37 @@ void fill_params(FLASH_NAMESPACE::Flash_fwd_params& params, bool is_bf16,
   params.num_splits = 1;
 }
 
+bool aligned(const void* p) { return p && (reinterpret_cast<std::uintptr_t>(p) & 15) == 0; }
+
 }  // namespace
+
+namespace apxinf::cuda_new::cutlass_ops::detail {
+
+using ShortSelfTraits = ::Flash_fwd_kernel_traits<96, 16, 16, 1, false, false, cutlass::bfloat16_t>;
+
+__global__ void self_rope96(__grid_constant__ const FLASH_NAMESPACE::Flash_fwd_params params,
+                            const void* cos, const void* sin, float eps) {
+    FLASH_NAMESPACE::short_self_rms_rope_body<ShortSelfTraits, false, false, false,
+        false, false, true, false, false>(params, 0, blockIdx.z, 0, cos, sin, eps);
+}
+
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_bf16_short_self_rms_rope(
+    const void* q, const void* k, const void* v, const void* cos, const void* sin,
+    void* output, void* lse, float scale, float eps, cudaStream_t stream) {
+    if (!stream || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(cos) ||
+        !aligned(sin) || !aligned(output) || !aligned(lse)) {
+        return cudaErrorInvalidValue;
+    }
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    using detail::ShortSelfTraits;
+    static_assert(ShortSelfTraits::kSmemSize == 9216 && ShortSelfTraits::kNThreads == 32);
+    FLASH_NAMESPACE::Flash_fwd_params p{};
+    fill_params(p, true, q, k, v, output, lse, 1, 10, 10, 8, 8, 96, scale);
+    detail::self_rope96<<<dim3(1, 1, 8), 320, ShortSelfTraits::kSmemSize, stream>>>(p, cos, sin, eps);
+    return cudaGetLastError();
+}
 
 namespace apxinf::cuda_new::cutlass_ops {
 
