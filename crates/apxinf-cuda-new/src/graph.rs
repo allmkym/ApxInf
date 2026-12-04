@@ -16,6 +16,52 @@ pub struct CapturedGraph {
 }
 
 impl CapturedGraph {
+    /// Instantiate a parent from child graphs in dependency order. Dependencies are
+    /// indices of earlier children. The parent retains each child's captured resources.
+    ///
+    /// # Safety
+    /// `children` must order all accesses to storage shared by their CUDA operations.
+    /// Resources that the children do not own must remain live until replay completes.
+    /// The caller must drain pending work before dropping the parent.
+    pub unsafe fn compose(
+        ctx: &CudaContext,
+        children: Vec<(Self, Vec<usize>)>,
+        boundaries: Rc<dyn Any>,
+    ) -> Result<Self> {
+        let stream = ctx.shared_stream();
+        if children.is_empty() || crate::workspace::is_capturing() {
+            return Err(Error::Other("parent graph requires children outside capture".into()));
+        }
+        for (index, (child, dependencies)) in children.iter().enumerate() {
+            if !Arc::ptr_eq(&stream, &child.stream) || dependencies.iter().any(|&dep| dep >= index) {
+                return Err(Error::Other("invalid child graph stream or dependency".into()));
+            }
+        }
+
+        let (graph, exec) = stream.with_current_device(|| unsafe {
+            let mut graph = std::ptr::null_mut();
+            ffi::check_cuda(ffi::cudaGraphCreate(&mut graph, 0))?;
+            let result = (|| {
+                let mut nodes = Vec::with_capacity(children.len());
+                for (child, dependencies) in &children {
+                    let dependencies: Vec<_> = dependencies.iter().map(|&i| nodes[i]).collect();
+                    let mut node = std::ptr::null_mut();
+                    ffi::check_cuda(ffi::cudaGraphAddChildGraphNode(
+                        &mut node, graph, dependencies.as_ptr(), dependencies.len(), child.graph,
+                    ))?;
+                    nodes.push(node);
+                }
+                instantiate(graph)
+            })();
+            if result.is_err() {
+                let _ = ffi::cudaGraphDestroy(graph);
+            }
+            result.map(|exec| (graph, exec))
+        }).map_err(Error::Cuda)?;
+        let children: Vec<_> = children.into_iter().map(|(child, _)| child).collect();
+        Ok(Self { exec, graph, stream, _resources: vec![Rc::new(children), boundaries] })
+    }
+
     pub fn replay(&self) -> Result<()> {
         self.stream
             .with_current_device(|| unsafe {
@@ -63,28 +109,23 @@ pub(crate) fn end(ctx: &CudaContext) -> std::result::Result<CapturedGraph, Strin
         clear_capture_error();
     }
     end_status?;
-    let mut exec: ffi::cudaGraphExec_t = std::ptr::null_mut();
-    let status = unsafe {
-        ffi::cudaGraphInstantiate(
-            &mut exec,
-            graph,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if let Err(error) = ffi::check_cuda(status) {
-        unsafe {
-            let _ = ffi::cudaGraphDestroy(graph);
+    match instantiate(graph) {
+        Ok(exec) => Ok(CapturedGraph { exec, graph, stream: ctx.shared_stream(), _resources: retained }),
+        Err(error) => {
+            unsafe { let _ = ffi::cudaGraphDestroy(graph); }
+            Err(error)
         }
-        return Err(error);
     }
-    Ok(CapturedGraph {
-        exec,
-        graph,
-        stream: ctx.shared_stream(),
-        _resources: retained,
-    })
+}
+
+fn instantiate(graph: ffi::cudaGraph_t) -> std::result::Result<ffi::cudaGraphExec_t, String> {
+    let mut exec = std::ptr::null_mut();
+    unsafe {
+        ffi::check_cuda(ffi::cudaGraphInstantiate(
+            &mut exec, graph, std::ptr::null_mut(), std::ptr::null_mut(), 0,
+        ))?;
+    }
+    Ok(exec)
 }
 
 /// Discard a failed or unwinding capture without instantiating its graph.

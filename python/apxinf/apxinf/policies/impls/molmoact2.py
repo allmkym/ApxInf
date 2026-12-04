@@ -337,6 +337,7 @@ class MolmoAct2Policy:
         self.state_key = state_key
         self.prompt_key = prompt_key
         self.image_transform = image_transform
+        self._resize_pair = None
         if image_layout not in (None, "hwc", "chw"):
             raise ValueError("MolmoAct2 image_layout must be 'hwc', 'chw', or None (auto)")
         self.image_layout = image_layout
@@ -393,8 +394,9 @@ class MolmoAct2Policy:
         metadata: Optional[Mapping[str, Any]] = None,
     ) -> "MolmoAct2Policy":
         model_dir = Path(model_dir)
+        resize_pair = None
         if image_transform is None:
-            _resize_backend()  # fail before any weight is loaded when the host resize is unavailable
+            torch, torchvision = _resize_backend()
         config = json.loads((model_dir / "config.json").read_text())
         check_checkpoint_config(config)
         stats = json.loads((model_dir / "norm_stats.json").read_text())
@@ -413,6 +415,10 @@ class MolmoAct2Policy:
                 import apxinf_py
             except ImportError as error:
                 raise ImportError("MolmoAct2Policy requires the native apxinf-py package") from error
+            # Native SIMD rounding is validated on this AArch64 Torch build.
+            if (image_transform is None and torch.__version__ == "2.10.0+cu130"
+                    and torchvision.__version__ == "0.25.0+cu130"):
+                resize_pair = getattr(apxinf_py, "_resize_libero_camera_pair", None)
             model_runner = apxinf_py.ModelRunner.load(
                 "molmoact2",
                 model_dir,
@@ -425,7 +431,7 @@ class MolmoAct2Policy:
         if tokenizer is None:
             tokenizer = _Tokenizer(model_dir)
         keys = tuple(image_keys) if image_keys is not None else tuple(tag.get("camera_keys") or ())
-        return cls(
+        policy = cls(
             model_runner,
             tokenizer=tokenizer,
             state_normalizer=state_normalizer,
@@ -441,6 +447,8 @@ class MolmoAct2Policy:
             image_layout=image_layout,
             metadata=metadata,
         )
+        policy._resize_pair = resize_pair
+        return policy
 
     # ------------------------------------------------------------------ inference
 
@@ -572,7 +580,7 @@ class MolmoAct2Policy:
             if layout == "chw":
                 image = np.ascontiguousarray(image.transpose(1, 2, 0))
             if self.image_transform is None:
-                frame = resize_bilinear_u8(image, self.image_size)
+                frame = image
             else:
                 # a caller-supplied resize replaces the default (the default is already the official one)
                 frame = np.asarray(self.image_transform(image))
@@ -582,6 +590,11 @@ class MolmoAct2Policy:
                         f"got {frame.dtype} {frame.shape}"
                     )
             frames.append(frame)
+        if self.image_transform is None:
+            if (self._resize_pair is not None and self.image_size == 378 and len(frames) == 2
+                    and all(frame.shape == (256, 256, 3) for frame in frames)):
+                return self._resize_pair(*(np.ascontiguousarray(frame) for frame in frames))
+            frames = [resize_bilinear_u8(frame, self.image_size) for frame in frames]
         return np.ascontiguousarray(np.stack(frames))
 
     def _noise(self, noise: Optional[np.ndarray]) -> Optional[np.ndarray]:
