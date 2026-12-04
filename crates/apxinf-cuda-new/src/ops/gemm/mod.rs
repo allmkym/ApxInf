@@ -14,7 +14,9 @@ mod observer;
 mod packed_bf16_layout;
 pub mod packed_qkv;
 pub mod packed_swiglu;
+mod planar_swiglu;
 mod weight;
+pub use planar_swiglu::{PlanarSwiGlu, PlanarSwiGluWeights};
 pub use weight::{OutputMajorSlot, RepackedWeight};
 
 pub use contracts::{

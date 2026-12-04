@@ -1,18 +1,21 @@
-//! Device weights. Linear weights are transposed once at load from the checkpoint's `[out, in]`
-//! to the canonical GEMM `[in, out]` (K, N) layout. Two checkpoint tensors are re-expressed at
-//! load time (and nowhere else):
+//! Device weights. Dense linear weights use canonical GEMM `[in, out]` (K, N) layout; eligible
+//! VLM MLPs instead store a backend-packed gate/up and down. Checkpoint transforms at load:
 //! * `att_proj` `[q|k|v]` rows and `ff_proj` `[up|gate]` rows are split into separate blocks;
 //! * the patch-embedding weight's input axis is permuted from the processor's `(dy, dx, c)` patch
 //!   order to the `(c, dy, dx)` order of the existing GPU patchify kernel (pure K permutation);
 //! * the two embedding tables are concatenated into one `[vocab + additional, hidden]` table.
 use super::host::{self, Collected};
 use crate::cuda_molmoact2::backend::{
-    ops::gemm::{packed_qkv::PackedQkv, packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights}},
+    ops::gemm::{
+        packed_qkv::PackedQkv,
+        packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights},
+        PlanarSwiGlu, PlanarSwiGluWeights,
+    },
     CudaContext,
 };
 use crate::cuda_molmoact2::config::MolmoAct2Config;
 use apxinf_core::{DType, Error, Result, Tensor};
-use std::{collections::BTreeMap, path::Path};
+use std::{cell::RefCell, collections::BTreeMap, path::Path, rc::{Rc, Weak}};
 
 pub(in crate::cuda_molmoact2) struct Linear {
     /// `[in, out]` BF16.
@@ -59,11 +62,27 @@ pub(in crate::cuda_molmoact2) struct LmBlock {
     pub k_norm: Tensor,
     pub attn_out: Linear,
     pub ff_norm: Tensor,
+    pub mlp: VlmMlp,
+}
+
+pub(in crate::cuda_molmoact2) struct DenseVlmMlp {
     /// First half of `ff_proj` (multiplied by the activated gate).
     pub up: Linear,
     /// Second half of `ff_proj` (activated).
     pub gate: Linear,
     pub down: Linear,
+}
+
+impl DenseVlmMlp {
+    fn from_weights([gate, up, down]: [Tensor; 3]) -> Self {
+        let linear = |weight| Linear { weight, bias: None };
+        Self { gate: linear(gate), up: linear(up), down: linear(down) }
+    }
+}
+
+pub(in crate::cuda_molmoact2) enum VlmMlp {
+    Dense(DenseVlmMlp),
+    Planar(PlanarSwiGluWeights),
 }
 
 pub(in crate::cuda_molmoact2) struct ExpertBlock {
@@ -111,6 +130,9 @@ pub(in crate::cuda_molmoact2) struct Bf16Weights {
     /// `[vocab + additional, hidden]`.
     pub wte: Tensor,
     pub blocks: Vec<LmBlock>,
+    pub vlm_planar: Option<PlanarSwiGlu>,
+    /// Only live dense requests/plans own the unpacked layouts; planar-only requests never allocate them.
+    dense_vlm_fallback: RefCell<Weak<Vec<Option<DenseVlmMlp>>>>,
     pub expert: Expert,
     /// FP32 `inv_freq` buffer of the checkpoint (the official RoPE source).
     pub inv_freq: Vec<f32>,
@@ -130,9 +152,23 @@ fn put_linear(c: &mut Collected, key: String, host_weight: Tensor, device: usize
     c.insert(key, upload(&host::transpose(&host_weight)?, device)?)
 }
 
+fn executed_vlm_mlp(prefix: &str, layers: usize) -> bool {
+    prefix.strip_prefix("model.transformer.blocks.")
+        .and_then(|part| part.strip_suffix(".mlp."))
+        .and_then(|index| index.parse::<usize>().ok())
+        .is_some_and(|index| index < layers.saturating_sub(1))
+}
+
+#[derive(Clone, Copy, Default)]
+struct WeightPacking {
+    expert_mlp: bool,
+    expert_qkv: bool,
+    vlm_mlp: bool,
+}
+
 fn ingest(
     c: &mut Collected, name: &str, tensor: &Tensor, cfg: &MolmoAct2Config,
-    device: usize, pack_expert_mlp: bool, pack_expert_qkv: bool,
+    device: usize, pack: WeightPacking,
 ) -> Result<()> {
     if host::is_skipped(name) {
         return Ok(());
@@ -170,9 +206,21 @@ fn ingest(
             return Err(bad(format!("{name}: expected {} rows", 2 * i)));
         }
         // `x, gate = ff_proj(h).chunk(2)`: the first half is multiplied by act(second half).
-        put_linear(c, format!("{prefix}ff_up.weight"), host::row_slice(&b, 0, i)?, device)?;
-        put_linear(c, format!("{prefix}ff_gate.weight"), host::row_slice(&b, i, 2 * i)?, device)?;
-    } else if pack_expert_qkv && (name.ends_with("self_attn.qkv.weight") || name.ends_with("self_attn.qkv.bias")) {
+        let up = host::row_slice(&b, 0, i)?;
+        let gate = host::row_slice(&b, i, 2 * i)?;
+        if pack.vlm_mlp && executed_vlm_mlp(prefix, t.layers) {
+            c.insert(format!("{prefix}ff_up.weight"), up)?;
+            c.insert(format!("{prefix}ff_gate.weight"), gate)?;
+        } else {
+            put_linear(c, format!("{prefix}ff_up.weight"), up, device)?;
+            put_linear(c, format!("{prefix}ff_gate.weight"), gate, device)?;
+        }
+    } else if pack.vlm_mlp && ["ff_out.weight", "ff_gate.weight", "ff_up.weight"].into_iter()
+        .filter_map(|suffix| name.strip_suffix(suffix))
+        .any(|prefix| executed_vlm_mlp(prefix, t.layers))
+    {
+        c.insert(name.to_owned(), b)?;
+    } else if pack.expert_qkv && (name.ends_with("self_attn.qkv.weight") || name.ends_with("self_attn.qkv.bias")) {
         c.insert(name.to_owned(), b)?;
     } else if let Some(prefix) = name.strip_suffix("self_attn.qkv.weight") {
         // Expert self-attention: `qkv(x).view(B, T, 3, heads, head_dim)`, i.e. rows are [Q | K | V].
@@ -196,7 +244,7 @@ fn ingest(
         put_linear(c, name.to_owned(), permuted, device)?;
     } else if name == "model.transformer.wte.embedding" || name == "model.transformer.wte.new_embedding" {
         c.insert(name.to_owned(), b)?; // stays on the host until the tables are joined
-    } else if pack_expert_mlp && name.starts_with("model.action_expert.blocks.")
+    } else if pack.expert_mlp && name.starts_with("model.action_expert.blocks.")
         && [".mlp.gate_proj.weight", ".mlp.up_proj.weight", ".mlp.down_proj.weight"]
             .into_iter().any(|suffix| name.ends_with(suffix))
     {
@@ -239,21 +287,83 @@ fn load_expert_qkv(c: &mut Collected, prefix: &str, width: usize, ctx: &CudaCont
     Ok(ExpertQkv::Dense { q: dense("q", 0)?, k: dense("k", 1)?, v: dense("v", 2)? })
 }
 
+fn load_vlm_mlp(
+    c: &mut Collected, keys: &[String; 3], hidden: usize, inner: usize,
+    ctx: &CudaContext, try_pack: bool,
+) -> Result<VlmMlp> {
+    let [gate, up, down] = keys;
+    if try_pack {
+        let wg = c.take(gate, &[inner, hidden])?;
+        let wu = c.take(up, &[inner, hidden])?;
+        let wd = c.take(down, &[hidden, inner])?;
+        if let Some(weights) = PlanarSwiGluWeights::try_pack(ctx, &wg, &wu, &wd)? {
+            return Ok(VlmMlp::Planar(weights));
+        }
+        let dense = |w| upload(&host::transpose(w)?, ctx.device_id());
+        return Ok(VlmMlp::Dense(DenseVlmMlp::from_weights([dense(&wg)?, dense(&wu)?, dense(&wd)?])));
+    }
+    Ok(VlmMlp::Dense(DenseVlmMlp::from_weights([
+        c.take(gate, &[hidden, inner])?, c.take(up, &[hidden, inner])?, c.take(down, &[inner, hidden])?,
+    ])))
+}
+
 impl Bf16Weights {
+    /// Canonical copies of the packed layers, only when a dense profile needs them. Existing plans
+    /// share the same allocations; the last plan to drop frees them, without rewriting packed bytes.
+    pub fn dense_vlm_fallback(&self, ctx: &CudaContext) -> Result<Rc<Vec<Option<DenseVlmMlp>>>> {
+        if let Some(dense) = self.dense_vlm_fallback.borrow().upgrade() {
+            return Ok(dense);
+        }
+        let dense: Result<Vec<_>> = self.blocks.iter().map(|block| match &block.mlp {
+            VlmMlp::Dense(_) => Ok(None),
+            VlmMlp::Planar(weights) => Ok(Some(DenseVlmMlp::from_weights(weights.unpack_dense(ctx)?))),
+        }).collect();
+        let dense = Rc::new(dense?);
+        *self.dense_vlm_fallback.borrow_mut() = Rc::downgrade(&dense);
+        Ok(dense)
+    }
+
+    pub fn planar_vlm_blocks(&self) -> usize {
+        self.blocks.iter().filter(|block| matches!(&block.mlp, VlmMlp::Planar(_))).count()
+    }
+
     pub fn load(dir: &Path, cfg: &MolmoAct2Config, ctx: &CudaContext) -> Result<Self> {
         let device = ctx.device_id();
         let ex = &cfg.expert;
         let packed_mlp = PackedSwiGlu::supports(ctx, ex.max_action_horizon, ex.hidden, ex.mlp_inner)
             .then(|| PackedSwiGlu::new(ctx)).transpose()?;
-        let pack_expert_qkv = PackedQkv::supports(ctx, ex.max_action_horizon, ex.heads, ex.head_dim)
-            && ex.hidden == 768;
+        let t = &cfg.text;
+        let vlm_planar = if (t.hidden, t.intermediate) == (2560, 9728) {
+            PlanarSwiGlu::try_new(ctx)?
+        } else {
+            None
+        };
+        let pack = WeightPacking {
+            expert_mlp: packed_mlp.is_some(),
+            expert_qkv: ex.hidden == 768 && PackedQkv::supports(ctx, ex.max_action_horizon, ex.heads, ex.head_dim),
+            vlm_mlp: vlm_planar.is_some(),
+        };
+        let mlp_keys = |i| ["ff_gate", "ff_up", "ff_out"].map(|part| {
+            format!("model.transformer.blocks.{i}.mlp.{part}.weight")
+        });
+        let mut vlm_mlps: Vec<Option<VlmMlp>> = (0..t.layers).map(|_| None).collect();
         let mut c = Collected {
             tensors: BTreeMap::new(),
             inv_freq: None,
         };
         apxinf_loader::safetensors::visit_native_shards(dir, |e| bad(e), |tensors| {
             for (name, tensor) in tensors {
-                ingest(&mut c, &name, &tensor, cfg, device, packed_mlp.is_some(), pack_expert_qkv)?;
+                ingest(&mut c, &name, &tensor, cfg, device, pack)?;
+            }
+            if pack.vlm_mlp {
+                // Complete a trio as soon as its shard(s) have been seen. Don't keep another model's
+                // worth of host FFN weights pending during checkpoint load.
+                for (i, mlp) in vlm_mlps.iter_mut().take(t.layers.saturating_sub(1)).enumerate() {
+                    let keys = mlp_keys(i);
+                    if mlp.is_none() && keys.iter().all(|key| c.tensors.contains_key(key)) {
+                        *mlp = Some(load_vlm_mlp(&mut c, &keys, t.hidden, t.intermediate, ctx, true)?);
+                    }
+                }
             }
             Ok(())
         })?;
@@ -262,7 +372,6 @@ impl Bf16Weights {
             return Err(bad("rotary inv_freq length does not match head_dim / 2"));
         }
         let (v, a) = (&cfg.vit, &cfg.adapter);
-        let t = &cfg.text;
 
         // Device linear weights are `[in, out]`; `in`/`out` below are the checkpoint's `[out, in]`.
         let linear = |c: &mut Collected, prefix: &str, out: usize, inp: usize, bias: bool| -> Result<Linear> {
@@ -317,8 +426,13 @@ impl Bf16Weights {
         drop(table);
 
         let mut blocks = Vec::with_capacity(t.layers);
-        for i in 0..t.layers {
+        for (i, mlp) in vlm_mlps.into_iter().enumerate() {
             let p = format!("model.transformer.blocks.{i}");
+            let mlp = match mlp {
+                Some(mlp) => mlp,
+                None => load_vlm_mlp(&mut c, &mlp_keys(i), t.hidden, t.intermediate, ctx,
+                    vlm_planar.is_some() && i + 1 < t.layers)?,
+            };
             blocks.push(LmBlock {
                 attn_norm: c.take(&format!("{p}.attn_norm.weight"), &[t.hidden])?,
                 q: linear(&mut c, &format!("{p}.self_attn.att_q"), t.heads * t.head_dim, t.hidden, false)?,
@@ -328,9 +442,7 @@ impl Bf16Weights {
                 k_norm: c.take(&format!("{p}.self_attn.k_norm.weight"), &[t.head_dim])?,
                 attn_out: linear(&mut c, &format!("{p}.self_attn.attn_out"), t.hidden, t.heads * t.head_dim, false)?,
                 ff_norm: c.take(&format!("{p}.ff_norm.weight"), &[t.hidden])?,
-                up: linear(&mut c, &format!("{p}.mlp.ff_up"), t.intermediate, t.hidden, false)?,
-                gate: linear(&mut c, &format!("{p}.mlp.ff_gate"), t.intermediate, t.hidden, false)?,
-                down: linear(&mut c, &format!("{p}.mlp.ff_out"), t.hidden, t.intermediate, false)?,
+                mlp,
             });
         }
         // The final norm is validated and consumed but not kept: this profile only reads the per-layer K/V
@@ -397,6 +509,8 @@ impl Bf16Weights {
             projector,
             wte,
             blocks,
+            vlm_planar,
+            dense_vlm_fallback: RefCell::new(Weak::new()),
             expert,
             inv_freq,
         })
@@ -416,7 +530,7 @@ mod tests {
                 let tensor = Tensor::from_raw(shape.clone().into(), dtype, apxinf_core::Device::Cpu, vec![]).unwrap();
                 let name = if shape.len() == 1 { "model.transformer.rotary_emb.inv_freq" } else { "linear.weight" };
                 let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
-                let error = ingest(&mut collected, name, &tensor, &cfg, 0, false, false).unwrap_err();
+                let error = ingest(&mut collected, name, &tensor, &cfg, 0, WeightPacking::default()).unwrap_err();
                 assert_eq!(error.to_string(), format!("MolmoAct2 weights: {name}: empty tensor with shape {shape:?}"));
                 assert!(collected.tensors.is_empty() && collected.inv_freq.is_none());
             }
@@ -436,7 +550,7 @@ mod tests {
         ] {
             for scalar in &scalars {
                 let mut collected = Collected { tensors: BTreeMap::new(), inv_freq: None };
-                let error = ingest(&mut collected, name, scalar, &cfg, 0, false, false).unwrap_err();
+                let error = ingest(&mut collected, name, scalar, &cfg, 0, WeightPacking::default()).unwrap_err();
                 let Error::Other(message) = error else {
                     panic!("expected a weight format error, got {error}");
                 };

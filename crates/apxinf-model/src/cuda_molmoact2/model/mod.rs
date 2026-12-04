@@ -26,6 +26,13 @@ pub(in crate::cuda_molmoact2) struct RequestPlan {
     rows: ContextRows,
 }
 
+#[cfg(test)]
+impl RequestPlan {
+    pub fn vlm_ffn_selection(&self) -> (usize, usize) {
+        self.prepared.vlm_ffn_selection()
+    }
+}
+
 pub(in crate::cuda_molmoact2) struct MolmoAct2Model {
     blocks: Bf16Blocks,
     cache: ExpertCache,
@@ -64,6 +71,10 @@ impl MolmoAct2Model {
     /// Device tables of an analysed request.
     pub fn plan_from(&self, host: &HostPlan) -> Result<RequestPlan> {
         Ok(RequestPlan { prepared: self.blocks.prepare_host(host)?, rows: self.blocks.context_rows_host(host)? })
+    }
+
+    pub fn report_vlm_ffn(&self, plan: &RequestPlan) {
+        self.blocks.report_vlm_ffn(&plan.prepared);
     }
 
     /// Rewrite a prepared plan's token-dependent contents in place; errors when the structure differs.

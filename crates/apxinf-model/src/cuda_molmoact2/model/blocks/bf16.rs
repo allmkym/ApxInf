@@ -20,6 +20,7 @@
 use crate::cuda_molmoact2::backend::ops::{
     attention::ShortCrossAttention, norm::{indexed_context_rms, supports_indexed_context},
     concat_rows, elementwise_activation, elementwise_add, elementwise_mul, embedding_gather, gemm, gemm_bias,
+    gemm::PlanarSwiGlu,
     pointwise::silu_mul, AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
 };
 use crate::cuda_molmoact2::backend::{
@@ -31,10 +32,9 @@ use crate::cuda_molmoact2::math::{
     half_swap_ids, plan_prefill_segments, rope_operands_per_head, rope_table, two_view_layout, AttentionSegment,
     PoolingMaps, SegmentKind, TokenLayout, NUM_VIEWS,
 };
-use crate::cuda_molmoact2::weights::{upload, Bf16Weights, LayerNorm, Linear};
+use crate::cuda_molmoact2::weights::{upload, Bf16Weights, DenseVlmMlp, LayerNorm, Linear, VlmMlp};
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
-use std::ops::Range;
-use std::rc::Rc;
+use std::{cell::RefCell, collections::BTreeSet, ops::Range, rc::Rc};
 
 /// Which attention stream a per-head Q/K operation works on.
 #[derive(Clone, Copy)]
@@ -62,6 +62,9 @@ pub(in crate::cuda_molmoact2) struct Prepared {
     pub layout: TokenLayout,
     pub maps: PoolingMaps,
     pub plan: Vec<AttentionSegment>,
+    planar_vlm_blocks: usize,
+    /// Canonical weights for the packed layers of an unsupported profile, held for graph lifetime.
+    dense_vlm_fallback: Option<Rc<Vec<Option<DenseVlmMlp>>>>,
     token_ids: Tensor,
     /// `[tokens]` zeros: gather ids that broadcast a one-row table to every position.
     zero_ids: Tensor,
@@ -82,6 +85,15 @@ pub(in crate::cuda_molmoact2) struct Prepared {
     /// Some positions are invalid (padding): their attention output rows are never produced by a
     /// segment, so they are zeroed instead of left undefined (see `prefill`).
     has_padding: bool,
+}
+
+#[cfg(test)]
+impl Prepared {
+    pub fn vlm_ffn_selection(&self) -> (usize, usize) {
+        let unpacked = self.dense_vlm_fallback.as_ref()
+            .map_or(0, |layers| layers.iter().flatten().count());
+        (self.planar_vlm_blocks, unpacked)
+    }
 }
 
 /// Host-side result of analysing one request's prompt tokens ([`Bf16Blocks::analyze`]).
@@ -129,6 +141,7 @@ pub(in crate::cuda_molmoact2) struct Bf16Blocks {
     attention: AttentionPolicy,
     numerics: AttentionNumerics,
     short_cross: Option<ShortCrossAttention>,
+    reported_planar_rows: RefCell<BTreeSet<usize>>,
     /// All-ones weights for the unit-weight RMSNorm of the two-step composition (hidden / head width).
     ones_hidden: Tensor,
     ones_head: Tensor,
@@ -609,6 +622,7 @@ impl Bf16Blocks {
             attention,
             numerics,
             short_cross,
+            reported_planar_rows: RefCell::new(BTreeSet::new()),
             ones_hidden,
             ones_head,
             ones_expert_hidden,
@@ -688,11 +702,20 @@ impl Bf16Blocks {
                 swap_ids: upload(&Tensor::from_i32(vec![rows * 2], &half_swap_ids(rows))?, device)?,
             })
         };
+        let packed = self.weights.planar_vlm_blocks();
+        let planar_vlm_blocks = if PlanarSwiGlu::supports_rows(tokens) { packed } else { 0 };
+        let dense_vlm_fallback = if packed > 0 && planar_vlm_blocks == 0 {
+            Some(self.weights.dense_vlm_fallback(&self.ctx)?)
+        } else {
+            None
+        };
         Ok(Prepared {
             tokens,
             layout,
             maps,
             plan,
+            planar_vlm_blocks,
+            dense_vlm_fallback,
             token_ids: upload(&Tensor::from_i32(vec![tokens], &ids)?, device)?,
             zero_ids: upload(&Tensor::from_i32(vec![tokens], &vec![0i32; tokens])?, device)?,
             merge_ids: upload(&Tensor::from_i32(vec![tokens], &merge)?, device)?,
@@ -704,6 +727,14 @@ impl Bf16Blocks {
             zero_text_row: zeros(1, self.cfg.text.hidden)?,
             has_padding: valid.iter().any(|&v| !v),
         })
+    }
+
+    pub fn report_vlm_ffn(&self, prep: &Prepared) {
+        let planar = prep.planar_vlm_blocks;
+        if planar > 0 && self.reported_planar_rows.borrow_mut().insert(prep.tokens) {
+            eprintln!("MolmoAct2 planar VLM FFN blocks: {planar}/{} (rows={})",
+                self.weights.blocks.len().saturating_sub(1), prep.tokens);
+        }
     }
 
     /// Rewrite the token-dependent contents of a prepared profile in place (token ids and visible context
@@ -1018,7 +1049,7 @@ impl Bf16Blocks {
         let (last, preceding) = self.weights.blocks.split_last().ok_or_else(|| {
             Error::Other("MolmoAct2 prefill: missing final VLM block".into())
         })?;
-        for blk in preceding {
+        for (i, blk) in preceding.iter().enumerate() {
             let h = self.rms(&x, &blk.attn_norm, t.eps, prep)?;
             let q = self.linear(&h, &blk.q)?.reshape(dims(&[tokens, t.heads, t.head_dim]))?;
             let k = self.linear(&h, &blk.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
@@ -1038,9 +1069,27 @@ impl Bf16Blocks {
             let o = self.linear(&attn.reshape(dims(&[tokens, t.heads * t.head_dim]))?, &blk.attn_out)?;
             let x1 = self.add(&x, &o)?;
             let n = self.rms(&x1, &blk.ff_norm, t.eps, prep)?;
-            let gate = self.linear(&n, &blk.gate)?;
-            let up = self.linear(&n, &blk.up)?;
-            let m = self.linear(&silu_mul(&self.ctx, &gate, &up)?, &blk.down)?;
+            let dense = |weights: &DenseVlmMlp| -> Result<Tensor> {
+                let gate = self.linear(&n, &weights.gate)?;
+                let up = self.linear(&n, &weights.up)?;
+                self.linear(&silu_mul(&self.ctx, &gate, &up)?, &weights.down)
+            };
+            let m = match &blk.mlp {
+                VlmMlp::Dense(weights) => dense(weights)?,
+                VlmMlp::Planar(weights) if prep.planar_vlm_blocks > 0 => {
+                    let op = self.weights.vlm_planar.as_ref().ok_or_else(|| {
+                        Error::Other("MolmoAct2 VLM: missing planar SwiGLU operator".into())
+                    })?;
+                    op.run(&self.ctx, &n, weights)?
+                }
+                VlmMlp::Planar(_) => {
+                    let weights = prep.dense_vlm_fallback.as_ref()
+                        .and_then(|fallback| fallback[i].as_ref()).ok_or_else(|| {
+                            Error::Other("MolmoAct2 VLM: missing dense fallback for packed SwiGLU".into())
+                        })?;
+                    dense(weights)?
+                }
+            };
             x = self.add(&x1, &m)?;
             kv.push(LayerKv { key: k_out, value: v });
         }

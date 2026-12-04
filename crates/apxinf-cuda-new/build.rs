@@ -608,6 +608,15 @@ fn main() {
     }
     let patched_fa2_root =
         (!fa2_e4m3_sources.is_empty()).then(|| stage_patched_fa2(&native, &fa2_root, &out));
+    // Append these SM110 jobs after the existing groups to preserve their indexed object names.
+    let planar_swiglu_sources = native_sm110.then(|| {
+        [
+            "planar_swiglu_pair_sm110.cu",
+            "planar_swiglu_down_sm110.cu",
+            "planar_swiglu_unpack.cu",
+        ]
+        .map(|source| native.join("kernels/gemm").join(source))
+    });
     let missing_sources = generic_sources
         .iter()
         .chain(&cutlass_sources)
@@ -615,6 +624,7 @@ fn main() {
         .chain(&cutlass_sm87_sources)
         .chain(&cutlass_sm89_sources)
         .chain(&fa2_sources)
+        .chain(planar_swiglu_sources.iter().flatten())
         .chain(&fa2_e4m3_sources)
         .filter(|path| !path.is_file())
         .map(|path| path.display().to_string())
@@ -716,6 +726,12 @@ fn main() {
             fa2_e4m3_sources
                 .into_iter()
                 .map(|source| (source, false, false, false, false, false, true)),
+        )
+        .chain(
+            planar_swiglu_sources
+                .into_iter()
+                .flatten()
+                .map(|source| (source, false, true, false, false, false, false)),
         )
         .enumerate()
     {

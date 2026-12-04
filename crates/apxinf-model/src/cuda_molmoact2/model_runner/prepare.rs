@@ -96,8 +96,7 @@ impl ModelRunner {
 
         // Publish independent device storage: the result never aliases a scratch buffer.
         let mut out = alloc_tensor(&self.ctx, vec![horizon, width], DType::F32)?;
-        self.model.forward(&rgb, &plan, &noise, &mut out)?;
-        self.ctx.synchronize().map_err(Error::Cuda)?;
+        prepare_and_drain(&self.ctx, || self.model.forward(&rgb, &plan, &noise, &mut out))?;
         Ok(Action::new(out))
     }
 }
@@ -246,6 +245,7 @@ impl Plan {
             },
         };
         ctx.synchronize().map_err(Error::Cuda)?;
+        model.report_vlm_ffn(&plan);
         let spec = sample.observation.inference_spec();
         Ok(Self {
             graph,
@@ -277,6 +277,11 @@ impl Plan {
 
     pub fn is_graph(&self) -> bool {
         self.graph.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn vlm_ffn_selection(&self) -> (usize, usize) {
+        self.plan.vlm_ffn_selection()
     }
 
     /// Bind the request's inputs into the plan's stable buffers and execute. `host` is the analysis of
