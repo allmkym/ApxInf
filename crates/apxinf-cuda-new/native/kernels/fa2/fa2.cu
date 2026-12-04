@@ -11,6 +11,7 @@
 
 #include "flash_attn/flash.h"
 #include "flash_attn/namespace_config.h"
+#include "short_kv_bf16.cuh"
 
 namespace FLASH_NAMESPACE {
 
@@ -235,6 +236,21 @@ int fa2_splitkv(
     return static_cast<int>(cudaErrorInvalidValue);
   }
   return static_cast<int>(cudaSuccess);
+}
+
+int fa2_bf16_short_kv(const void* q, const void* k, const void* v,
+                       void* output, void* softmax_lse, int batch,
+                       float softmax_scale, cudaStream_t stream) {
+  // Grid Y is limited to 65535. Head and row strides are multiples of two
+  // BF16 values; the provider registry checks the base binding alignment.
+  if (batch <= 0 || batch > 65535) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  FLASH_NAMESPACE::Flash_fwd_params params;
+  fill_params(params, true, q, k, v, output, softmax_lse, batch, 1, 4,
+              16, 16, 72, softmax_scale);
+  detail::short_kv_bf16<<<dim3(1, batch, 4), 128, 0, stream>>>(params);
+  return static_cast<int>(cudaGetLastError());
 }
 
 int fa2_bf16(

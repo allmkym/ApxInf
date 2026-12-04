@@ -19,7 +19,7 @@
 //!   plain `RgbToPatches` (true FP32 division) differs from it only at byte value 127.
 use crate::cuda_molmoact2::backend::ops::{
     concat_rows, elementwise_activation, elementwise_add, elementwise_mul, embedding_gather, gemm, gemm_bias,
-    AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
+    pointwise::silu_mul, AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
 };
 use crate::cuda_molmoact2::backend::{
     attention, gather, norm, AttentionArgs, AttentionMask, AttentionPolicy,
@@ -157,8 +157,11 @@ mod expert {
     //! once ([`ExpertCache`]) like the official modulation cache; the VLM context and the per-request
     //! projection are rebuilt for every observation.
     use super::*;
-    use crate::cuda_molmoact2::backend::ops::elementwise_scale;
-    use crate::cuda_molmoact2::backend::{quantization, QuantizationArgs, QuantizationSemantic};
+    use crate::cuda_molmoact2::backend::ops::{elementwise_scale, ResidualGate};
+    use crate::cuda_molmoact2::backend::{
+        quantization, residual_add, BiasOrder, NormNumerics, QuantizationArgs,
+        QuantizationSemantic, ResidualAddArgs,
+    };
     use crate::cuda_molmoact2::math::{
         block_modulation_ids, encoder_attention_mask, expert_inv_freq, final_modulation_ids, timestep_embedding,
     };
@@ -173,12 +176,12 @@ mod expert {
         ids: Tensor,
     }
 
-    /// `(shift, 1 + scale, gate)` of one block, each `[steps * 3 * rows, hidden]` BF16. Row
-    /// `(step * 3 + stage) * rows + r`, stages self / cross / MLP, repeats the modulation vector per row.
+    /// Shift and `1 + scale` expanded per action row for the separate modulation math.
+    /// The gated residual reads the unexpanded `[steps * 3, 3, hidden]` (shift, scale, gate) table.
     struct BlockModulation {
         shift: Tensor,
         one_plus_scale: Tensor,
-        gate: Tensor,
+        style: Tensor,
     }
 
     /// Checkpoint-only expert operands, built once.
@@ -236,8 +239,23 @@ mod expert {
         }
 
         /// Residual with a gated branch: `bf16(x + bf16(gate * branch))`.
-        fn gated_residual(&self, x: &Tensor, branch: &Tensor, gate: &Tensor) -> Result<Tensor> {
-            self.add(x, &self.mul(branch, gate)?)
+        fn gated_residual(&self, x: &Tensor, branch: &Tensor, style: &Tensor) -> Result<Tensor> {
+            let hidden = self.bf(x.shape().dims())?;
+            residual_add(
+                &self.ctx,
+                ResidualAddArgs {
+                    input: branch,
+                    bias: None,
+                    residual: x,
+                    gate: Some(ResidualGate::GroupedStyle {
+                        style,
+                        numerics: NormNumerics::StagedBf16,
+                    }),
+                    hidden: &hidden,
+                    bias_order: BiasOrder::SingleRound,
+                },
+            )?;
+            Ok(hidden)
         }
 
         pub fn cast_f32_to_bf16(&self, x: &Tensor) -> Result<Tensor> {
@@ -271,16 +289,17 @@ mod expert {
             let act = self.activate(&conditioning, ElementwiseActivation::Silu)?;
 
             let ones_blocks = self.ones(&[steps * 3 * rows, h])?;
-            let ids: Vec<Tensor> = (0..3).map(|k| self.upload_i32(&block_modulation_ids(steps, rows, k))).collect::<Result<_>>()?;
+            let shift_ids = self.upload_i32(&block_modulation_ids(steps, rows, 0))?;
+            let scale_ids = self.upload_i32(&block_modulation_ids(steps, rows, 1))?;
             let mut blocks = Vec::with_capacity(w.blocks.len());
             for blk in &w.blocks {
                 // [steps, 9 * hidden] -> rows (step * 9 + stage * 3 + kind) of width hidden.
                 let table = self.linear(&act, &blk.modulation)?.reshape(dims(&[steps * 9, h]))?;
                 let n = steps * 3 * rows;
-                let shift = self.gather_rows(&table, &ids[0], n)?;
-                let scale = self.gather_rows(&table, &ids[1], n)?;
-                let gate = self.gather_rows(&table, &ids[2], n)?;
-                blocks.push(BlockModulation { shift, one_plus_scale: self.add(&scale, &ones_blocks)?, gate });
+                let shift = self.gather_rows(&table, &shift_ids, n)?;
+                let scale = self.gather_rows(&table, &scale_ids, n)?;
+                let style = table.reshape(dims(&[steps * 3, 3, h]))?;
+                blocks.push(BlockModulation { shift, one_plus_scale: self.add(&scale, &ones_blocks)?, style });
             }
             let final_table = self.linear(&act, &w.final_modulation)?.reshape(dims(&[steps * 2, h]))?;
             let n = steps * rows;
@@ -386,6 +405,10 @@ mod expert {
             self.rows_view(table, (step * 3 + stage) * cache.rows, cache.rows, &[cache.rows, self.cfg.expert.hidden])
         }
 
+        fn residual_style(&self, m: &BlockModulation, step: usize, stage: usize) -> Result<Tensor> {
+            self.rows_view(&m.style, step * 3 + stage, 1, &[1, 3, self.cfg.expert.hidden])
+        }
+
         /// One expert block at flow step `step` on action rows `x [rows, hidden]`.
         pub fn expert_block(
             &self,
@@ -415,22 +438,22 @@ mod expert {
             let q = self.expert_rope(&q, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
             let k = self.expert_rope(&k, cache)?.reshape(dims(&[1, rows, heads, hd]))?;
             let attn = attention(&q, &k, &v.reshape(dims(&[1, rows, heads, hd]))?)?;
-            let x1 = self.gated_residual(x, &self.linear(&attn, &blk.self_out)?, &self.stage_rows(&m.gate, step, 0, cache)?)?;
+            let x1 = self.gated_residual(x, &self.linear(&attn, &blk.self_out)?, &self.residual_style(m, step, 0)?)?;
 
             // cross-attention over this layer's context; the queries are normalised, the keys already are.
             let n = self.expert_rms(&x1, EXPERT_NORM_EPS)?;
             let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 1, cache)?, &self.stage_rows(&m.shift, step, 1, cache)?)?;
             let q = self.expert_rms(&per_head(&self.linear(&h, &blk.cross_q)?)?, ex.qk_norm_eps)?;
             let attn = attention(&q.reshape(dims(&[1, rows, heads, hd]))?, &context.0, &context.1)?;
-            let x2 = self.gated_residual(&x1, &self.linear(&attn, &blk.cross_out)?, &self.stage_rows(&m.gate, step, 1, cache)?)?;
+            let x2 = self.gated_residual(&x1, &self.linear(&attn, &blk.cross_out)?, &self.residual_style(m, step, 1)?)?;
 
             // MLP: down(silu(gate(h)) * up(h)).
             let n = self.expert_rms(&x2, EXPERT_NORM_EPS)?;
             let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 2, cache)?, &self.stage_rows(&m.shift, step, 2, cache)?)?;
-            let g = self.activate(&self.linear(&h, &blk.gate)?, ElementwiseActivation::Silu)?;
-            let u = self.linear(&h, &blk.up)?;
-            let mlp = self.linear(&self.mul(&g, &u)?, &blk.down)?;
-            self.gated_residual(&x2, &mlp, &self.stage_rows(&m.gate, step, 2, cache)?)
+            let gate = self.linear(&h, &blk.gate)?;
+            let up = self.linear(&h, &blk.up)?;
+            let mlp = self.linear(&silu_mul(&self.ctx, &gate, &up)?, &blk.down)?;
+            self.gated_residual(&x2, &mlp, &self.residual_style(m, step, 2)?)
         }
 
         /// Velocity `[rows, max_action_dim]` of the trajectory `[rows, max_action_dim]` at flow step `step`
@@ -874,11 +897,9 @@ impl Bf16Blocks {
         self.dense_attention(&q4, &k4, &v4, &mut att, false)?;
         let pooled = self.linear(&att.reshape(dims(&[rows, a.hidden]))?, &w.pooling.wo)?;
         // Projector: w2(silu(w1 x) * w3 x), each step rounded to BF16 like torch.
-        let g = self.activate(&self.linear(&pooled, &w.projector.w1)?, ElementwiseActivation::Silu)?;
-        let u = self.linear(&pooled, &w.projector.w3)?;
-        let gu = self.bf(g.shape().dims())?;
-        elementwise_mul(&self.ctx, &g, &u, &gu)?;
-        self.linear(&gu, &w.projector.w2)
+        let gate = self.linear(&pooled, &w.projector.w1)?;
+        let up = self.linear(&pooled, &w.projector.w3)?;
+        self.linear(&silu_mul(&self.ctx, &gate, &up)?, &w.projector.w2)
     }
 
     // ---------------------------------------------------------------- embeddings
@@ -914,7 +935,10 @@ impl Bf16Blocks {
         let t = &self.cfg.text;
         let tokens = prep.tokens;
         let mut kv = Vec::with_capacity(t.layers);
-        for blk in &self.weights.blocks {
+        let (last, preceding) = self.weights.blocks.split_last().ok_or_else(|| {
+            Error::Other("MolmoAct2 prefill: missing final VLM block".into())
+        })?;
+        for blk in preceding {
             let h = self.rms(&x, &blk.attn_norm, t.eps, prep)?;
             let q = self.linear(&h, &blk.q)?.reshape(dims(&[tokens, t.heads, t.head_dim]))?;
             let k = self.linear(&h, &blk.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
@@ -934,15 +958,19 @@ impl Bf16Blocks {
             let o = self.linear(&attn.reshape(dims(&[tokens, t.heads * t.head_dim]))?, &blk.attn_out)?;
             let x1 = self.add(&x, &o)?;
             let n = self.rms(&x1, &blk.ff_norm, t.eps, prep)?;
-            let gate = self.activate(&self.linear(&n, &blk.gate)?, ElementwiseActivation::Silu)?;
+            let gate = self.linear(&n, &blk.gate)?;
             let up = self.linear(&n, &blk.up)?;
-            let gu = self.bf(gate.shape().dims())?;
-            elementwise_mul(&self.ctx, &gate, &up, &gu)?;
-            let m = self.linear(&gu, &blk.down)?;
+            let m = self.linear(&silu_mul(&self.ctx, &gate, &up)?, &blk.down)?;
             x = self.add(&x1, &m)?;
             kv.push(LayerKv { key: k_out, value: v });
         }
-        // The final norm of the language model is not applied: only the K/V cache is consumed.
+        // The action expert consumes the final block's K/V, not its output hidden state.
+        // The cache is formed before attention and the MLP; neither can affect these tensors.
+        let h = self.rms(&x, &last.attn_norm, t.eps, prep)?;
+        let k = self.linear(&h, &last.k)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
+        let v = self.linear(&h, &last.v)?.reshape(dims(&[tokens, t.kv_heads, t.head_dim]))?;
+        let key = self.qk_norm_rope(&k, &last.k_norm, Qk::Key, prep)?;
+        kv.push(LayerKv { key, value: v });
         Ok(kv)
     }
 

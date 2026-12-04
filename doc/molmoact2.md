@@ -76,6 +76,15 @@ checkpoint and `torch`/`torchvision`; options `--execution`, `--tactics`,
 | Request validation, noise handling, plan cache, result ownership | `model_runner/{runner,prepare}.rs` |
 | Checkpoint config, loader options, host/device weights | `config.rs`, `load.rs`, `weights/{host,bf16}.rs` |
 
+The last VLM block computes only the normalized and rotated key and the value
+that the action expert consumes; no later VLM block reads its hidden output.
+The connector, VLM and expert MLPs use the shared BF16 SiLU-multiply operator,
+which preserves the BF16 rounding of the SiLU result before multiplying by `up`.
+These optimizations apply to both graph and eager execution without changing
+checkpoint validation. On supported SM110 builds, dense BF16 connector pooling
+(one query and four keys per window) can select a warp-based FA2 candidate;
+other shapes and devices keep the ordinary attention route.
+
 **Prompt and state.** The task text is normalized like the official
 `_normalize_question_text`. The state is normalized with the `libero` q01/q99
 statistics (first seven entries; the eighth, the gripper, is kept), clipped,
