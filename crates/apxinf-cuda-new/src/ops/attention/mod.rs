@@ -4,7 +4,10 @@ pub(crate) mod execution;
 mod gates;
 mod kv_cache_attention;
 mod segmented_attention;
+mod short_cross;
 mod softmax;
+
+pub use short_cross::ShortCrossAttention;
 
 pub use attention::attention;
 pub use contracts::{

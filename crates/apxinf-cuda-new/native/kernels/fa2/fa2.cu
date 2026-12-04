@@ -13,6 +13,7 @@
 #include "flash_attn/namespace_config.h"
 #include "short_kv_bf16.cuh"
 #include "short_self_rms_rope_bf16.cuh"
+#include "cross_rms_bf16.cuh"
 
 namespace FLASH_NAMESPACE {
 
@@ -109,6 +110,46 @@ extern "C" cudaError_t apxinf_fa2_bf16_short_self_rms_rope(
     FLASH_NAMESPACE::Flash_fwd_params p{};
     fill_params(p, true, q, k, v, output, lse, 1, 10, 10, 8, 8, 96, scale);
     detail::self_rope96<<<dim3(1, 1, 8), 320, ShortSelfTraits::kSmemSize, stream>>>(p, cos, sin, eps);
+    return cudaGetLastError();
+}
+
+namespace apxinf::cuda_new::cutlass_ops::detail {
+
+using CrossRmsTraits = ::Flash_fwd_kernel_traits<96, 16, 64, 1, false, false, cutlass::bfloat16_t>;
+constexpr int kCrossRmsSharedBytes = CrossRmsTraits::kSmemSize + 2 * 64 * 96 * 2 + 2 * 16 * 64 * sizeof(float);
+static_assert(CrossRmsTraits::kNThreads == 32 && kCrossRmsSharedBytes == 60416);
+
+__global__ void cross_rms96(__grid_constant__ const FLASH_NAMESPACE::Flash_fwd_params params,
+                            float eps, const void* unit) {
+    FLASH_NAMESPACE::cross_rms_body<CrossRmsTraits, false, false, false,
+        false, false, true, false, false>(params, 0, blockIdx.z, 0, eps, unit);
+}
+
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_prepare_cross_rms(int device, int* supported) {
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    *supported = 0;
+    int limit = 0;
+    auto status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    if (status != cudaSuccess || limit < detail::kCrossRmsSharedBytes) return status;
+    status = cudaFuncSetAttribute(detail::cross_rms96, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  detail::kCrossRmsSharedBytes);
+    if (status == cudaSuccess) *supported = 1;
+    return status;
+}
+
+extern "C" cudaError_t apxinf_fa2_cross_rms(
+    const void* q, const void* k, const void* v, const void* unit, void* output,
+    void* lse, int key_rows, float scale, float eps, cudaStream_t stream) {
+    if ((key_rows != 495 && key_rows != 487 && key_rows != 485) || !stream ||
+        !aligned(q) || !aligned(k) || !aligned(v) || !aligned(unit) || !aligned(output) || !aligned(lse)) {
+        return cudaErrorInvalidValue;
+    }
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    FLASH_NAMESPACE::Flash_fwd_params params{};
+    fill_params(params, true, q, k, v, output, lse, 1, 10, key_rows, 8, 8, 96, scale);
+    detail::cross_rms96<<<dim3(1, 1, 8), 384, detail::kCrossRmsSharedBytes, stream>>>(params, eps, unit);
     return cudaGetLastError();
 }
 

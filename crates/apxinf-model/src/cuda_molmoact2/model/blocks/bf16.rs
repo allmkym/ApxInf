@@ -18,6 +18,7 @@
 //!   expresses exactly that (`((float(v) * float(1/255)) * 2) - 1` in FP32, one BF16 rounding); the
 //!   plain `RgbToPatches` (true FP32 division) differs from it only at byte value 127.
 use crate::cuda_molmoact2::backend::ops::{
+    attention::ShortCrossAttention, norm::{indexed_context_rms, supports_indexed_context},
     concat_rows, elementwise_activation, elementwise_add, elementwise_mul, embedding_gather, gemm, gemm_bias,
     pointwise::silu_mul, AttentionNumerics, ElementwiseActivation, GemmArgs, GemmBiasArgs, GemmPolicy, WeightVersion,
 };
@@ -127,6 +128,7 @@ pub(in crate::cuda_molmoact2) struct Bf16Blocks {
     gemm: GemmPolicy,
     attention: AttentionPolicy,
     numerics: AttentionNumerics,
+    short_cross: Option<ShortCrossAttention>,
     /// All-ones weights for the unit-weight RMSNorm of the two-step composition (hidden / head width).
     ones_hidden: Tensor,
     ones_head: Tensor,
@@ -150,8 +152,9 @@ mod expert {
     //!   and the sum rounded to BF16, which is the same arithmetic as the VLM's composed rotation;
     //! * cross-attention has no RoPE; the context path is `context_{k,v}_proj`, `context_norm`, head reshape,
     //!   and (keys only) the block's cross `k_norm`, in that order;
-    //! * the cross-attention mask is realised by gathering the visible context rows *before* the projection,
-    //!   which is the same set of keys as the official additive mask (masked probabilities are exactly zero).
+    //! * the cross-attention mask is realised by gathering visible context rows, either before the
+    //!   projection or from its BF16 result during indexed normalization. The visible set matches the
+    //!   official additive mask.
     //!
     //! Timestep conditioning and per-step modulation depend only on the checkpoint, so they are computed
     //! once ([`ExpertCache`]) like the official modulation cache; the VLM context and the per-request
@@ -204,6 +207,7 @@ mod expert {
     /// values `[1, rows, heads, head_dim]` over the visible VLM rows.
     pub(in crate::cuda_molmoact2) struct ExpertContext {
         pub layers: Vec<(Tensor, Tensor)>,
+        indexed: bool,
     }
 
     impl Bf16Blocks {
@@ -359,11 +363,20 @@ mod expert {
         /// One layer of the context adapter: gather the visible rows of the VLM cache `[tokens, kv_heads,
         /// head_dim]` -> shared `context_{k,v}_proj` (no bias) -> `context_norm` -> head reshape -> (keys
         /// only) the block's cross `k_norm`. Returns `[1, rows, heads, head_dim]` tensors.
-        pub fn expert_context_layer(&self, kv: &LayerKv, rows: &ContextRows) -> Result<(Tensor, Tensor)> {
+        fn expert_context_layer(&self, kv: &LayerKv, rows: &ContextRows, indexed: bool) -> Result<(Tensor, Tensor)> {
             let ex = &self.cfg.expert;
             let w = &self.weights.expert;
             let kv_width = self.cfg.text.kv_heads * self.cfg.text.head_dim;
             let tokens = kv.key.shape().dims()[0];
+            if indexed {
+                let projected_key = self.linear(&kv.key.reshape(dims(&[tokens, kv_width]))?, &w.context_k)?;
+                let projected_value = self.linear(&kv.value.reshape(dims(&[tokens, kv_width]))?, &w.context_v)?;
+                let (key, value) = indexed_context_rms(
+                    &self.ctx, &projected_key, &projected_value, &rows.ids, EXPERT_NORM_EPS, ex.qk_norm_eps,
+                )?;
+                let shape = [1, rows.count, ex.heads, ex.head_dim];
+                return Ok((key.reshape(dims(&shape))?, value.reshape(dims(&shape))?));
+            }
             let project = |t: &Tensor, proj: &Linear, key_norm: bool| -> Result<Tensor> {
                 let visible = self.gather_rows(&t.reshape(dims(&[tokens, kv_width]))?, &rows.ids, rows.count)?;
                 let normed = self.expert_rms(&self.linear(&visible, proj)?, EXPERT_NORM_EPS)?;
@@ -379,11 +392,14 @@ mod expert {
             if kv.len() != self.weights.expert.blocks.len() {
                 return Err(Error::Other(format!("MolmoAct2 expert: {} K/V layers for {} blocks", kv.len(), self.weights.expert.blocks.len())));
             }
+            let indexed = self.short_cross.is_some() && kv.first().is_some_and(|layer| {
+                supports_indexed_context(&self.ctx, layer.key.shape().dims()[0], rows.count)
+            });
             let mut layers = Vec::with_capacity(kv.len());
             for layer in kv {
-                layers.push(self.expert_context_layer(layer, rows)?);
+                layers.push(self.expert_context_layer(layer, rows, indexed)?);
             }
-            Ok(ExpertContext { layers })
+            Ok(ExpertContext { layers, indexed })
         }
 
         // ---------------------------------------------------------------- velocity network
@@ -430,6 +446,7 @@ mod expert {
             step: usize,
             cache: &ExpertCache,
             context: &(Tensor, Tensor),
+            short_cross: Option<&ShortCrossAttention>,
             prepared_input: Option<Tensor>,
         ) -> Result<(Tensor, Option<Tensor>)> {
             let ex = &self.cfg.expert;
@@ -471,8 +488,13 @@ mod expert {
             // cross-attention over this layer's context; the queries are normalised, the keys already are.
             let n = self.expert_rms(&x1, EXPERT_NORM_EPS)?;
             let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 1, cache)?, &self.stage_rows(&m.shift, step, 1, cache)?)?;
-            let q = self.expert_rms(&per_head(&self.linear(&h, &blk.cross_q)?)?, ex.qk_norm_eps)?;
-            let attn = attention(&q.reshape(dims(&[1, rows, heads, hd]))?, &context.0, &context.1)?;
+            let q = self.linear(&h, &blk.cross_q)?;
+            let attn = if let Some(op) = short_cross {
+                op.run(&self.ctx, &q, &context.0, &context.1, &self.ones_expert_head, ex.qk_norm_eps)?
+            } else {
+                let q = self.expert_rms(&per_head(&q)?, ex.qk_norm_eps)?;
+                attention(&q.reshape(dims(&[1, rows, heads, hd]))?, &context.0, &context.1)?
+            };
             let x2 = self.gated_residual(&x1, &self.linear(&attn, &blk.cross_out)?, &self.residual_style(m, step, 1)?)?;
 
             // MLP: down(silu(gate(h)) * up(h)).
@@ -513,8 +535,9 @@ mod expert {
             let w = &self.weights.expert;
             let mut x = self.linear(trajectory, &w.action_embed)?;
             let mut prepared_input = None;
+            let short_cross = self.short_cross.as_ref().filter(|_| context.indexed);
             for (i, ctx_layer) in context.layers.iter().enumerate() {
-                (x, prepared_input) = self.expert_block(i, &x, step, cache, ctx_layer, prepared_input)?;
+                (x, prepared_input) = self.expert_block(i, &x, step, cache, ctx_layer, short_cross, prepared_input)?;
             }
             let h = match prepared_input {
                 Some(h) => h,
@@ -569,6 +592,15 @@ impl Bf16Blocks {
         let ones = |n: usize| upload(&Tensor::from_bf16(vec![n], &vec![half::bf16::ONE; n])?, ctx.device_id());
         let (ones_hidden, ones_head) = (ones(cfg.text.hidden)?, ones(cfg.text.head_dim)?);
         let (ones_expert_hidden, ones_expert_head) = (ones(cfg.expert.hidden)?, ones(cfg.expert.head_dim)?);
+        let ex = &cfg.expert;
+        let kv_width = cfg.text.kv_heads * cfg.text.head_dim;
+        let short_cross = if numerics == AttentionNumerics::Flexible
+            && (ex.max_action_horizon, ex.hidden, ex.heads, ex.head_dim, kv_width) == (10, 768, 8, 96, 1024)
+        {
+            ShortCrossAttention::try_new(&ctx)?
+        } else {
+            None
+        };
         Ok(Self {
             ctx,
             weights,
@@ -576,6 +608,7 @@ impl Bf16Blocks {
             gemm,
             attention,
             numerics,
+            short_cross,
             ones_hidden,
             ones_head,
             ones_expert_hidden,

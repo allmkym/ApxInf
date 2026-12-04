@@ -1,6 +1,7 @@
 #include "../../include/apxinf_cuda/norm.h"
 #include "../../framework/runtime_internal.h"
 #include "../../kernels/custom/norm.cuh"
+#include "../../kernels/custom/indexed_context_rms.cuh"
 #include "../../kernels/custom/norm_head.h"
 #include "../../kernels/custom/norm_weight_offset.h"
 #include "../../kernels/custom/quant_ops.h"
@@ -1104,4 +1105,20 @@ extern "C" apxinf_status_t apxinf_norm_launch(
                           ? launch_fixed_bf16(*runtime, *spec, *bindings)
                           : launch_fixed_f16(*spec, *bindings))));
   });
+}
+
+extern "C" cudaError_t apxinf_indexed_context_rms(
+    const void* key, const void* value, const void* rows, void* key_out,
+    void* value_out, int tokens, int count, float eps, float head_eps,
+    cudaStream_t stream) {
+  if (!key || !value || !rows || !key_out || !value_out || !stream ||
+      tokens != count + 2 || (count != 495 && count != 487 && count != 485)) {
+    return cudaErrorInvalidValue;
+  }
+  using BF = __nv_bfloat16;
+  apxinf::norm::kernels::indexed_context_rms<<<dim3(count, 2), 256, 0, stream>>>(
+      static_cast<const BF*>(key), static_cast<const BF*>(value),
+      static_cast<const int32_t*>(rows), static_cast<BF*>(key_out),
+      static_cast<BF*>(value_out), tokens, eps, head_eps);
+  return cudaGetLastError();
 }
