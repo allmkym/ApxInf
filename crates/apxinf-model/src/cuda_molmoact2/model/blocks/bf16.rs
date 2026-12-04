@@ -409,15 +409,29 @@ mod expert {
             self.rows_view(&m.style, step * 3 + stage, 1, &[1, 3, self.cfg.expert.hidden])
         }
 
-        /// One expert block at flow step `step` on action rows `x [rows, hidden]`.
-        pub fn expert_block(
+        /// Modulation at a block's input, or at the final projection after the last block.
+        fn expert_input_modulation(&self, index: usize, step: usize, cache: &ExpertCache) -> Result<(Tensor, Tensor)> {
+            if let Some(block) = cache.blocks.get(index) {
+                Ok((self.stage_rows(&block.one_plus_scale, step, 0, cache)?,
+                    self.stage_rows(&block.shift, step, 0, cache)?))
+            } else {
+                let rows = cache.rows;
+                let shape = [rows, self.cfg.expert.hidden];
+                Ok((self.rows_view(&cache.final_one_plus_scale, step * rows, rows, &shape)?,
+                    self.rows_view(&cache.final_shift, step * rows, rows, &shape)?))
+            }
+        }
+
+        /// Return the residual and, for a packed FFN, the next projection's modulated input.
+        fn expert_block(
             &self,
             index: usize,
             x: &Tensor,
             step: usize,
             cache: &ExpertCache,
             context: &(Tensor, Tensor),
-        ) -> Result<Tensor> {
+            prepared_input: Option<Tensor>,
+        ) -> Result<(Tensor, Option<Tensor>)> {
             let ex = &self.cfg.expert;
             let blk = &self.weights.expert.blocks[index];
             let m = &cache.blocks[index];
@@ -430,8 +444,14 @@ mod expert {
             let per_head = |t: &Tensor| -> Result<Tensor> { t.reshape(dims(&[rows * heads, hd])) };
 
             // self-attention: Q/K non-affine norm, RoPE, no mask, no causal.
-            let n = self.expert_rms(x, EXPERT_NORM_EPS)?;
-            let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 0, cache)?, &self.stage_rows(&m.shift, step, 0, cache)?)?;
+            let h = match prepared_input {
+                Some(h) => h,
+                None => {
+                    let n = self.expert_rms(x, EXPERT_NORM_EPS)?;
+                    let (scale, shift) = self.expert_input_modulation(index, step, cache)?;
+                    self.modulate(&n, &scale, &shift)?
+                }
+            };
             let q = self.expert_rms(&per_head(&self.linear(&h, &blk.self_q)?)?, ex.qk_norm_eps)?;
             let k = self.expert_rms(&per_head(&self.linear(&h, &blk.self_k)?)?, ex.qk_norm_eps)?;
             let v = self.linear(&h, &blk.self_v)?;
@@ -451,20 +471,26 @@ mod expert {
             let n = self.expert_rms(&x2, EXPERT_NORM_EPS)?;
             let h = self.modulate(&n, &self.stage_rows(&m.one_plus_scale, step, 2, cache)?, &self.stage_rows(&m.shift, step, 2, cache)?)?;
             use crate::cuda_molmoact2::weights::ExpertMlp;
-            let mlp = match &blk.mlp {
+            let style = self.residual_style(m, step, 2)?;
+            match &blk.mlp {
                 ExpertMlp::Dense { gate, up, down } => {
                     let gate = self.linear(&h, gate)?;
                     let up = self.linear(&h, up)?;
-                    self.linear(&silu_mul(&self.ctx, &gate, &up)?, down)?
+                    let mlp = self.linear(&silu_mul(&self.ctx, &gate, &up)?, down)?;
+                    Ok((self.gated_residual(&x2, &mlp, &style)?, None))
                 }
                 ExpertMlp::Packed { weights, bias: [gate, up, down] } => {
+                    use crate::cuda_molmoact2::backend::ops::gemm::packed_swiglu::ResidualRmsModulation;
                     let op = self.weights.expert.packed_mlp.as_ref().ok_or_else(|| {
                         Error::Other("packed Expert weights are missing their activation table".into())
                     })?;
-                    op.run(&self.ctx, &h, weights, [gate, up, down])?
+                    let (scale, shift) = self.expert_input_modulation(index + 1, step, cache)?;
+                    let (hidden, input) = op.run(&self.ctx, &h, weights, [gate, up, down], ResidualRmsModulation {
+                        residual: &x2, gate_style: &style, scale: &scale, shift: &shift, eps: EXPERT_NORM_EPS,
+                    })?;
+                    Ok((hidden, Some(input)))
                 }
-            };
-            self.gated_residual(&x2, &mlp, &self.residual_style(m, step, 2)?)
+            }
         }
 
         /// Velocity `[rows, max_action_dim]` of the trajectory `[rows, max_action_dim]` at flow step `step`
@@ -478,16 +504,18 @@ mod expert {
         ) -> Result<Tensor> {
             let w = &self.weights.expert;
             let mut x = self.linear(trajectory, &w.action_embed)?;
+            let mut prepared_input = None;
             for (i, ctx_layer) in context.layers.iter().enumerate() {
-                x = self.expert_block(i, &x, step, cache, ctx_layer)?;
+                (x, prepared_input) = self.expert_block(i, &x, step, cache, ctx_layer, prepared_input)?;
             }
-            let n = self.expert_rms(&x, EXPERT_NORM_EPS)?;
-            let rows = cache.rows;
-            let h = self.modulate(
-                &n,
-                &self.rows_view(&cache.final_one_plus_scale, step * rows, rows, &[rows, self.cfg.expert.hidden])?,
-                &self.rows_view(&cache.final_shift, step * rows, rows, &[rows, self.cfg.expert.hidden])?,
-            )?;
+            let h = match prepared_input {
+                Some(h) => h,
+                None => {
+                    let n = self.expert_rms(&x, EXPERT_NORM_EPS)?;
+                    let (scale, shift) = self.expert_input_modulation(w.blocks.len(), step, cache)?;
+                    self.modulate(&n, &scale, &shift)?
+                }
+            };
             self.linear(&h, &w.final_out)
         }
 

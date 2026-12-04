@@ -1,6 +1,6 @@
-//! Fixed BF16 biased SwiGLU plus down projection. The packed intermediate is
-//! intentionally not exposed as a tensor: its N8-major layout is private to
-//! the two kernels. Unsupported devices use the caller's ordinary GEMMs.
+//! Fixed BF16 biased SwiGLU with down projection and a residual/RMS epilogue.
+//! The N8-major activation and FP32 down planes stay private to the operator.
+//! Unsupported devices use the caller's ordinary GEMMs.
 #[cfg(any(apxinf_segmented_attention_sm110, test))]
 mod layout;
 
@@ -31,7 +31,13 @@ unsafe extern "C" {
         down_bias: *const c_void,
         product: *mut c_void,
         partial: *mut c_void,
-        output: *mut c_void,
+        residual: *const c_void,
+        gate_style: *const c_void,
+        scale: *const c_void,
+        shift: *const c_void,
+        hidden: *mut c_void,
+        modulated: *mut c_void,
+        eps: f32,
         stream: raw::cudaStream_t,
     ) -> raw::cudaError_t;
 }
@@ -48,6 +54,18 @@ pub struct PackedSwiGluWeights {
 pub struct PackedSwiGlu {
     #[cfg(apxinf_segmented_attention_sm110)]
     lut: CudaBuffer,
+}
+
+/// Epilogue inputs for the staged BF16 residual and non-affine RMS modulation.
+pub struct ResidualRmsModulation<'a> {
+    pub residual: &'a Tensor,
+    /// `[1, 3, 768]` style in shift, scale, gate order. Only the gate row is read.
+    pub gate_style: &'a Tensor,
+    /// The next projection's pre-rounded `1 + scale`, expanded to `[10, 768]`.
+    pub scale: &'a Tensor,
+    /// The next projection's shift, expanded to `[10, 768]`.
+    pub shift: &'a Tensor,
+    pub eps: f32,
 }
 
 impl PackedSwiGlu {
@@ -122,12 +140,12 @@ impl PackedSwiGlu {
         }
     }
 
-    /// Execute the packed operator on the current context stream. The public
-    /// output is contiguous; product and partials live in the runtime arena.
+    /// Return the updated residual and the normalized/modulated next input,
+    /// both as contiguous BF16 tensors on the current context stream.
     pub fn run(
         &self, ctx: &CudaContext, input: &Tensor, weights: &PackedSwiGluWeights,
-        bias: [&Tensor; 3],
-    ) -> Result<Tensor> {
+        bias: [&Tensor; 3], epilogue: ResidualRmsModulation<'_>,
+    ) -> Result<(Tensor, Tensor)> {
         #[cfg(apxinf_segmented_attention_sm110)]
         {
             if !Self::supports(ctx, 10, 768, 3072) || input.shape().dims() != [10, 768]
@@ -140,36 +158,56 @@ impl PackedSwiGlu {
                     return Err(Error::Other("invalid packed SwiGLU bias".into()));
                 }
             }
+            let ResidualRmsModulation { residual, gate_style, scale, shift, eps } = epilogue;
+            for (tensor, shape) in [(residual, &[10, 768][..]), (gate_style, &[1, 3, 768]),
+                                    (scale, &[10, 768]), (shift, &[10, 768])] {
+                if tensor.dtype() != DType::BF16 || tensor.shape().dims() != shape {
+                    return Err(Error::Other("invalid packed SwiGLU residual or modulation operand".into()));
+                }
+            }
+            if !eps.is_finite() || eps <= 0.0 {
+                return Err(Error::Other("packed SwiGLU RMS epsilon must be finite and positive".into()));
+            }
             let stream = ctx.stream();
             workspace::validate_capture_target(ctx.device_id(), stream.handle() as usize)?;
             let buffer = |t: &Tensor| CudaBuffer::from_tensor(t).map_err(Error::Cuda);
             let (a, gb, ub, db) = (buffer(input)?, buffer(bias[0])?, buffer(bias[1])?, buffer(bias[2])?);
-            for (b, align) in [(&a, 16), (&gb, 4), (&ub, 4), (&db, 2), (&self.lut, 2), (&weights.gate_up, 16), (&weights.down, 16)] {
+            let residual = buffer(residual)?;
+            let gate_style = buffer(gate_style)?;
+            let scale = buffer(scale)?;
+            let shift = buffer(shift)?;
+            let bindings = [(&a, 16), (&gb, 4), (&ub, 4), (&db, 2), (&self.lut, 2),
+                            (&weights.gate_up, 16), (&weights.down, 16), (&residual, 4),
+                            (&gate_style, 4), (&scale, 4), (&shift, 4)];
+            for (b, align) in bindings {
                 if b.device() != ctx.device_id() || b.ptr() as usize % align != 0 {
                     return Err(Error::Other("invalid packed SwiGLU device or alignment".into()));
                 }
             }
             let product = workspace::output_buffer(ctx, 10 * 3072 * 2)?;
             let partial = workspace::output_buffer(ctx, 3 * 10 * 768 * 4)?;
-            let output = ctx.allocate_output(Shape::new(vec![10, 768]), DType::BF16)?;
-            let out = buffer(&output)?;
-            // Keep graph pointers valid without extending any arena suballocation
-            // lease. Preparation and capture must reuse slots in the same order.
-            for b in [&a, &gb, &ub, &db, &self.lut, &weights.gate_up, &weights.down,
-                      &product, &partial, &out] {
+            let hidden = ctx.allocate_output(Shape::new(vec![10, 768]), DType::BF16)?;
+            let modulated = ctx.allocate_output(Shape::new(vec![10, 768]), DType::BF16)?;
+            let hidden_buffer = buffer(&hidden)?;
+            let modulated_buffer = buffer(&modulated)?;
+            // Keep graph pointers valid without extending arena suballocation leases.
+            for b in bindings.into_iter().map(|(buffer, _)| buffer)
+                .chain([&product, &partial, &hidden_buffer, &modulated_buffer]) {
                 workspace::retain_buffer(&b.retained_for_execution());
             }
             stream.with_current_device(|| unsafe {
                 raw::check_cuda(apxinf_packed_swiglu_m10_k768_n3072_sm110(
                     a.ptr(), weights.gate_up.ptr(), weights.down.ptr(), self.lut.ptr(),
-                    gb.ptr(), ub.ptr(), db.ptr(), product.ptr(), partial.ptr(), out.ptr(), stream.handle(),
+                    gb.ptr(), ub.ptr(), db.ptr(), product.ptr(), partial.ptr(), residual.ptr(),
+                    gate_style.ptr(), scale.ptr(), shift.ptr(), hidden_buffer.ptr(),
+                    modulated_buffer.ptr(), eps, stream.handle(),
                 ))
             }).map_err(Error::Cuda)?;
-            Ok(output)
+            Ok((hidden, modulated))
         }
         #[cfg(not(apxinf_segmented_attention_sm110))]
         {
-            let _ = (ctx, input, weights, bias);
+            let _ = (ctx, input, weights, bias, epilogue);
             Err(Error::Other("packed SwiGLU is not compiled for this build".into()))
         }
     }

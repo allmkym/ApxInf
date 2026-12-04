@@ -273,18 +273,83 @@ __global__ __launch_bounds__(32*W) void down_codec(Plan p,float* partial){
 }
 }
 
+namespace packed_swiglu_down {
 namespace {
-__global__ void finish_down(const float* partial, const __nv_bfloat16* bias,
-                            __nv_bfloat16* output) {
-    constexpr int plane = 10 * 768;
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < plane) {
-        const float sum = __fadd_rn(__fadd_rn(partial[i], partial[plane + i]),
-                                    partial[2 * plane + i]);
-        output[i] = __float2bfloat16_rn(__fadd_rn(sum, __bfloat162float(bias[i % 768])));
+
+constexpr int kResidualRows = 10;
+constexpr int kResidualWidth = 768;
+constexpr int kResidualThreads = 128;
+constexpr int kPairsPerThread = kResidualWidth / (2 * kResidualThreads);
+
+// Pairing even and odd lanes preserves the original 256-thread RMS tree.
+// Deltas 8, 4, 2, 1 within each half warp correspond to the scalar warp's
+// deltas 16, 8, 4, 2. Add the odd lane to the even lane last.
+__device__ __forceinline__ float reduce_paired_rms(float even, float odd) {
+#pragma unroll
+    for (int delta = 8; delta > 0; delta >>= 1) {
+        even = __fadd_rn(even, __shfl_down_sync(0xffffffff, even, delta, 16));
+        odd = __fadd_rn(odd, __shfl_down_sync(0xffffffff, odd, delta, 16));
+    }
+    return __fadd_rn(even, odd);
+}
+
+__device__ __forceinline__ float ordered_down_bias(
+    const float* planes, int offset, __nv_bfloat16 bias) {
+    constexpr int kPlane = kResidualRows * kResidualWidth;
+    const float leading = __fadd_rn(planes[offset], planes[offset + kPlane]);
+    const float sum = __fadd_rn(leading, planes[offset + 2 * kPlane]);
+    return __fadd_rn(sum, __bfloat162float(bias));
+}
+
+__global__ __launch_bounds__(kResidualThreads) void finish_down_modulated(
+    const float* planes, const __nv_bfloat16* bias, const __nv_bfloat162* residual,
+    const __nv_bfloat162* gate, const __nv_bfloat162* scale, const __nv_bfloat162* shift,
+    __nv_bfloat162* hidden, __nv_bfloat162* modulated, float eps) {
+    __shared__ float roots[kResidualThreads / 16];
+    const int thread = threadIdx.x;
+    const int row = blockIdx.x * (kResidualWidth / 2);
+    float2 values[kPairsPerThread];
+    float even = 0.0f;
+    float odd = 0.0f;
+#pragma unroll
+    for (int pair = 0; pair < kPairsPerThread; ++pair) {
+        const int col = thread + pair * kResidualThreads;
+        const int offset = row + col;
+        const float lo = ordered_down_bias(planes, 2 * offset, bias[2 * col]);
+        const float hi = ordered_down_bias(planes, 2 * offset + 1, bias[2 * col + 1]);
+        const auto branch = __float22bfloat162_rn(make_float2(lo, hi));
+        const auto update = __hmul2_rn(branch, gate[col]);
+        const auto next = __hadd2_rn(residual[offset], update);
+        hidden[offset] = next;
+        const auto value = __bfloat1622float2(next);
+        values[pair] = value;
+        even = __fmaf_rn(value.x, value.x, even);
+        odd = __fmaf_rn(value.y, value.y, odd);
+    }
+    const float half_warp_sum = reduce_paired_rms(even, odd);
+    if ((thread & 15) == 0) roots[thread / 16] = half_warp_sum;
+    __syncthreads();
+
+    const int lane = thread & 31;
+    float sum = lane < kResidualThreads / 16 ? roots[lane] : 0.0f;
+#pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+        sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, delta));
+    }
+    sum = __shfl_sync(0xffffffff, sum, 0);
+    const float inv = rsqrtf(sum / kResidualWidth + eps);
+#pragma unroll
+    for (int pair = 0; pair < kPairsPerThread; ++pair) {
+        const int offset = row + thread + pair * kResidualThreads;
+        const auto value = values[pair];
+        const auto unit = __float22bfloat162_rn(make_float2(value.x * inv, value.y * inv));
+        const auto scaled = __hmul2_rn(unit, scale[offset]);
+        modulated[offset] = __hadd2_rn(scaled, shift[offset]);
     }
 }
+
 }  // namespace
+}  // namespace packed_swiglu_down
 
 extern "C" cudaError_t apxinf_packed_swiglu_fill_sm110(
     unsigned short* lut, cudaStream_t stream) {
@@ -296,8 +361,10 @@ extern "C" cudaError_t apxinf_packed_swiglu_m10_k768_n3072_sm110(
     const __nv_bfloat16* input, const uint4* gate_up, const uint4* down,
     const unsigned short* lut, const __nv_bfloat16* gate_bias,
     const __nv_bfloat16* up_bias, const __nv_bfloat16* down_bias,
-    __nv_bfloat16* product, float* partial, __nv_bfloat16* output,
-    cudaStream_t stream) {
+    __nv_bfloat16* product, float* partial, const __nv_bfloat162* residual,
+    const __nv_bfloat162* gate_style, const __nv_bfloat162* scale,
+    const __nv_bfloat162* shift, __nv_bfloat162* hidden,
+    __nv_bfloat162* modulated, float eps, cudaStream_t stream) {
     packed_swiglu_gate::gate_up_codec<false><<<96, 128, 0, stream>>>(
         {input, gate_up, lut}, gate_bias, up_bias, product, nullptr, nullptr);
     auto status = cudaGetLastError();
@@ -306,6 +373,9 @@ extern "C" cudaError_t apxinf_packed_swiglu_m10_k768_n3072_sm110(
         {product, down}, partial);
     status = cudaGetLastError();
     if (status != cudaSuccess) return status;
-    finish_down<<<30, 256, 0, stream>>>(partial, down_bias, output);
+    using namespace packed_swiglu_down;
+    finish_down_modulated<<<kResidualRows, kResidualThreads, 0, stream>>>(
+        partial, down_bias, residual, gate_style + 2 * (kResidualWidth / 2),
+        scale, shift, hidden, modulated, eps);
     return cudaGetLastError();
 }
