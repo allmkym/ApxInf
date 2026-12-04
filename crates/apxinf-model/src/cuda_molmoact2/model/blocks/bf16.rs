@@ -32,7 +32,7 @@ use crate::cuda_molmoact2::math::{
     half_swap_ids, plan_prefill_segments, rope_operands_per_head, rope_table, two_view_layout, AttentionSegment,
     PoolingMaps, SegmentKind, TokenLayout, NUM_VIEWS,
 };
-use crate::cuda_molmoact2::weights::{upload, Bf16Weights, DenseVlmMlp, LayerNorm, Linear, VlmMlp};
+use crate::cuda_molmoact2::weights::{upload, Bf16Weights, DenseVlmMlp, LayerNorm, Linear, VitQkv, VlmMlp};
 use apxinf_core::{DType, Error, Result, Shape, Tensor};
 use std::{cell::RefCell, collections::BTreeSet, ops::Range, rc::Rc};
 
@@ -946,13 +946,23 @@ impl Bf16Blocks {
         let mut selected: Vec<Option<Tensor>> = vec![None; self.cfg.adapter.vit_layers.len()];
         for (i, blk) in w.vit.iter().enumerate() {
             let n1 = self.layer_norm(&x, &blk.attention_norm, v.eps)?;
-            let q = self.linear(&n1, &blk.wq)?;
-            let k = self.linear(&n1, &blk.wk)?;
-            let vv = self.linear(&n1, &blk.wv)?;
-            let shape = [NUM_VIEWS, side * side, v.heads, v.head_dim];
-            let (q, k, vv) = (q.reshape(dims(&shape))?, k.reshape(dims(&shape))?, vv.reshape(dims(&shape))?);
-            let mut a = self.bf(&shape)?;
-            self.dense_attention(&q, &k, &vv, &mut a, false)?;
+            let a = match &blk.qkv {
+                VitQkv::Packed(qkv) => {
+                    let attention = w.vit_packed_attention.as_ref().ok_or_else(|| {
+                        Error::Other("MolmoAct2 ViT: missing packed attention operator".into())
+                    })?;
+                    attention.run(&self.ctx, &self.linear(&n1, qkv)?)?
+                }
+                VitQkv::Separate([q, k, value]) => {
+                    let shape = [NUM_VIEWS, side * side, v.heads, v.head_dim];
+                    let q = self.linear(&n1, q)?.reshape(dims(&shape))?;
+                    let k = self.linear(&n1, k)?.reshape(dims(&shape))?;
+                    let value = self.linear(&n1, value)?.reshape(dims(&shape))?;
+                    let mut output = self.bf(&shape)?;
+                    self.dense_attention(&q, &k, &value, &mut output, false)?;
+                    output
+                }
+            };
             let o = self.linear(&a.reshape(dims(&[rows, v.hidden]))?, &blk.wo)?;
             let x1 = self.add(&x, &o)?;
             let n2 = self.layer_norm(&x1, &blk.ffn_norm, v.eps)?;

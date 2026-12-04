@@ -14,6 +14,9 @@
 #include "short_kv_bf16.cuh"
 #include "short_self_rms_rope_bf16.cuh"
 #include "cross_rms_bf16.cuh"
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+#include "packed_bf16_attention72.cuh"
+#endif
 
 namespace FLASH_NAMESPACE {
 
@@ -152,6 +155,58 @@ extern "C" cudaError_t apxinf_fa2_cross_rms(
     detail::cross_rms96<<<dim3(1, 1, 8), 384, detail::kCrossRmsSharedBytes, stream>>>(params, eps, unit);
     return cudaGetLastError();
 }
+
+#if defined(APXINF_SEGMENTED_ATTENTION_SM110)
+namespace apxinf::cuda_new::cutlass_ops::detail {
+using PackedAttention72Traits = ::Flash_fwd_kernel_traits<96, 128, 64, 4, false, false, cutlass::bfloat16_t>;
+using PackedAttention72Mma = cute::TiledMMA<cute::MMA_Atom<cute::SM80_16x8x16_F32BF16BF16F32_TN>,
+    cute::Layout<cute::Shape<cute::_4, cute::_1, cute::_1>>, cute::Tile<cute::_64, cute::_16, cute::_16>>;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static_assert(std::is_same_v<PackedAttention72Mma, PackedAttention72Traits::TiledMma>);
+#endif
+static_assert(PackedAttention72Traits::kSmemSize == 49152 && PackedAttention72Traits::kNThreads == 128);
+
+__global__ void packed_attention72(__grid_constant__ const FLASH_NAMESPACE::Flash_fwd_params params) {
+    FLASH_NAMESPACE::packed_bf16_attention72_body<PackedAttention72Traits, false, false, false,
+        false, false, false, false, false>(params, blockIdx.y, blockIdx.z, blockIdx.x);
+}
+}  // namespace apxinf::cuda_new::cutlass_ops::detail
+
+extern "C" cudaError_t apxinf_fa2_prepare_packed_bf16_attention72(int device, int* supported) {
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    *supported = 0;
+    int limit = 0;
+    auto status = cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    constexpr int kSharedBytes = detail::PackedAttention72Traits::kSmemSize;
+    if (status != cudaSuccess || limit < kSharedBytes) return status;
+    status = cudaFuncSetAttribute(detail::packed_attention72, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  kSharedBytes);
+    if (status == cudaSuccess) *supported = 1;
+    return status;
+}
+
+extern "C" cudaError_t apxinf_fa2_packed_bf16_attention72(
+    const void* packed, void* output, void* lse, float scale, cudaStream_t stream) {
+    if (!stream || !aligned(packed) || !aligned(output) || !aligned(lse)) return cudaErrorInvalidValue;
+    namespace detail = apxinf::cuda_new::cutlass_ops::detail;
+    constexpr int kTokens = 729, kHeads = 16, kHeadDim = 72;
+    constexpr int kPlaneBytes = kHeads * kHeadDim * sizeof(cutlass::bfloat16_t);
+    const auto* q = static_cast<const char*>(packed);
+    FLASH_NAMESPACE::Flash_fwd_params params{};
+    fill_params(params, true, q, q + kPlaneBytes, q + 2 * kPlaneBytes, output, lse,
+                2, kTokens, kTokens, kHeads, kHeads, kHeadDim, scale);
+    params.q_row_stride *= 3;
+    params.k_row_stride *= 3;
+    params.v_row_stride *= 3;
+    params.q_batch_stride *= 3;
+    params.k_batch_stride *= 3;
+    params.v_batch_stride *= 3;
+    using Traits = detail::PackedAttention72Traits;
+    detail::packed_attention72<<<dim3((kTokens + 127) / 128, 2, kHeads), Traits::kNThreads,
+                                 Traits::kSmemSize, stream>>>(params);
+    return cudaGetLastError();
+}
+#endif
 
 namespace apxinf::cuda_new::cutlass_ops {
 

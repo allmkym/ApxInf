@@ -6,10 +6,13 @@
 //! * the two embedding tables are concatenated into one `[vocab + additional, hidden]` table.
 use super::host::{self, Collected};
 use crate::cuda_molmoact2::backend::{
-    ops::gemm::{
-        packed_qkv::PackedQkv,
-        packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights},
-        PlanarSwiGlu, PlanarSwiGluWeights,
+    ops::{
+        attention::PackedBf16Attention72,
+        gemm::{
+            packed_qkv::PackedQkv,
+            packed_swiglu::{PackedSwiGlu, PackedSwiGluWeights},
+            PlanarSwiGlu, PlanarSwiGluWeights,
+        },
     },
     CudaContext,
 };
@@ -28,11 +31,14 @@ pub(in crate::cuda_molmoact2) struct LayerNorm {
     pub bias: Tensor,
 }
 
+pub(in crate::cuda_molmoact2) enum VitQkv {
+    Separate([Linear; 3]),
+    Packed(Linear),
+}
+
 pub(in crate::cuda_molmoact2) struct VitBlock {
     pub attention_norm: LayerNorm,
-    pub wq: Linear,
-    pub wk: Linear,
-    pub wv: Linear,
+    pub qkv: VitQkv,
     pub wo: Linear,
     pub ffn_norm: LayerNorm,
     pub w1: Linear,
@@ -125,6 +131,7 @@ pub(in crate::cuda_molmoact2) struct Bf16Weights {
     /// `[num_pos, hidden]`.
     pub positional_embedding: Tensor,
     pub vit: Vec<VitBlock>,
+    pub vit_packed_attention: Option<PackedBf16Attention72>,
     pub pooling: Pooling,
     pub projector: Projector,
     /// `[vocab + additional, hidden]`.
@@ -164,6 +171,7 @@ struct WeightPacking {
     expert_mlp: bool,
     expert_qkv: bool,
     vlm_mlp: bool,
+    vit_qkv: bool,
 }
 
 fn ingest(
@@ -249,6 +257,13 @@ fn ingest(
             .into_iter().any(|suffix| name.ends_with(suffix))
     {
         // Retain checkpoint orientation until the complete trio can be validated and packed.
+        c.insert(name.to_owned(), b)?;
+    } else if pack.vit_qkv && name.starts_with("model.vision_backbone.image_vit.transformer.resblocks.")
+        && ["wq", "wk", "wv"].into_iter().any(|projection| {
+            name.ends_with(&format!(".attention.{projection}.weight"))
+                || name.ends_with(&format!(".attention.{projection}.bias"))
+        })
+    {
         c.insert(name.to_owned(), b)?;
     } else if name.ends_with(".weight") && b.shape().ndim() == 2 {
         put_linear(c, name.to_owned(), b, device)?;
@@ -338,7 +353,14 @@ impl Bf16Weights {
         } else {
             None
         };
+        let v = &cfg.vit;
+        let vit_packed_attention = if (cfg.patch_side(), v.hidden, v.heads, v.head_dim) == (27, 1152, 16, 72) {
+            PackedBf16Attention72::try_new(ctx)?
+        } else {
+            None
+        };
         let pack = WeightPacking {
+            vit_qkv: vit_packed_attention.is_some(),
             expert_mlp: packed_mlp.is_some(),
             expert_qkv: ex.hidden == 768 && PackedQkv::supports(ctx, ex.max_action_horizon, ex.heads, ex.head_dim),
             vlm_mlp: vlm_planar.is_some(),
@@ -394,16 +416,41 @@ impl Bf16Weights {
         let mut vit = Vec::with_capacity(v.executed_layers);
         for i in 0..v.executed_layers {
             let p = format!("{vb}.image_vit.transformer.resblocks.{i}");
+            let names = ["wq", "wk", "wv"].map(|part| format!("{p}.attention.{part}"));
+            let qkv = if pack.vit_qkv {
+                let mut biases = Vec::with_capacity(3 * v.hidden);
+                let mut weights = Vec::with_capacity(3 * v.hidden * v.hidden);
+                for name in names {
+                    let weight = c.take(&format!("{name}.weight"), &[v.hidden, v.hidden])?;
+                    let bias = c.take(&format!("{name}.bias"), &[v.hidden])?;
+                    weights.extend_from_slice(weight.as_bf16()?);
+                    biases.extend_from_slice(bias.as_bf16()?);
+                }
+                let weight = Tensor::from_bf16(vec![3 * v.hidden, v.hidden], &weights)?;
+                let bias = Tensor::from_bf16(vec![3 * v.hidden], &biases)?;
+                VitQkv::Packed(Linear {
+                    weight: upload(&host::transpose(&weight)?, device)?,
+                    bias: Some(upload(&bias, device)?),
+                })
+            } else {
+                let [q, k, value] = names;
+                VitQkv::Separate([
+                    linear(&mut c, &q, v.hidden, v.hidden, true)?,
+                    linear(&mut c, &k, v.hidden, v.hidden, true)?,
+                    linear(&mut c, &value, v.hidden, v.hidden, true)?,
+                ])
+            };
             vit.push(VitBlock {
                 attention_norm: layer_norm(&mut c, &format!("{p}.attention_norm"), v.hidden)?,
-                wq: linear(&mut c, &format!("{p}.attention.wq"), v.hidden, v.hidden, true)?,
-                wk: linear(&mut c, &format!("{p}.attention.wk"), v.hidden, v.hidden, true)?,
-                wv: linear(&mut c, &format!("{p}.attention.wv"), v.hidden, v.hidden, true)?,
+                qkv,
                 wo: linear(&mut c, &format!("{p}.attention.wo"), v.hidden, v.hidden, true)?,
                 ffn_norm: layer_norm(&mut c, &format!("{p}.ffn_norm"), v.hidden)?,
                 w1: linear(&mut c, &format!("{p}.feed_forward.w1"), v.intermediate, v.hidden, true)?,
                 w2: linear(&mut c, &format!("{p}.feed_forward.w2"), v.hidden, v.intermediate, true)?,
             });
+        }
+        if pack.vit_qkv {
+            eprintln!("MolmoAct2 packed Vision QKV blocks: {}/{}", vit.len(), v.executed_layers);
         }
         let pool_in = v.hidden * a.vit_layers.len();
         let pooling = Pooling {
@@ -505,6 +552,7 @@ impl Bf16Weights {
             patch_embedding,
             positional_embedding,
             vit,
+            vit_packed_attention,
             pooling,
             projector,
             wte,
