@@ -10,20 +10,54 @@
 //! The VLM context and the adapter output belong to one observation: [`MolmoAct2Model::encode`] runs
 //! them once and the flow reuses the result for every step; a new observation always re-encodes.
 mod blocks;
-pub(super) use blocks::HostPlan;
-use blocks::{Bf16Blocks, ContextRows, ExpertCache, ExpertContext, Prepared};
+pub(super) use blocks::{ExpertContext, HostPlan};
+use blocks::{Bf16Blocks, ContextRows, ExpertCache, LayerKv, Prepared};
 
 use crate::cuda_molmoact2::backend::ops::{AttentionNumerics, GemmPolicy};
 use crate::cuda_molmoact2::backend::{AttentionPolicy, CudaBuffer, CudaContext};
 use crate::cuda_molmoact2::config::{MolmoAct2Config, LIBERO_ACTION_DIM};
 use crate::cuda_molmoact2::weights::Bf16Weights;
 use apxinf_core::{Error, Result, Tensor};
+use std::ops::Range;
 use std::rc::Rc;
+
+pub(in crate::cuda_molmoact2) const GRAPH_GROUP_LAYERS: usize = 3;
+pub(in crate::cuda_molmoact2) const GRAPH_GROUPS: usize = 12;
+
+#[derive(Clone)]
+pub(in crate::cuda_molmoact2) struct VlmState {
+    residual: Tensor,
+    normalized: Option<Tensor>,
+}
+
+impl VlmState {
+    pub fn from_residual(residual: Tensor) -> Self {
+        Self { residual, normalized: None }
+    }
+}
+
+pub(in crate::cuda_molmoact2) struct VlmGroup {
+    pub state: VlmState,
+    kv: Vec<LayerKv>,
+}
+
+pub(in crate::cuda_molmoact2) struct ExpertStep {
+    trajectory: Tensor,
+    hidden: Tensor,
+    modulation: Option<Tensor>,
+}
 
 /// Token-derived inputs of one request: prefill geometry plus the context rows the expert may see.
 pub(in crate::cuda_molmoact2) struct RequestPlan {
     prepared: Prepared,
     rows: ContextRows,
+}
+
+#[cfg(test)]
+impl RequestPlan {
+    pub fn vlm_ffn_selection(&self) -> (usize, usize) {
+        self.prepared.vlm_ffn_selection()
+    }
 }
 
 pub(in crate::cuda_molmoact2) struct MolmoAct2Model {
@@ -66,6 +100,10 @@ impl MolmoAct2Model {
         Ok(RequestPlan { prepared: self.blocks.prepare_host(host)?, rows: self.blocks.context_rows_host(host)? })
     }
 
+    pub fn report_vlm_ffn(&self, plan: &RequestPlan) {
+        self.blocks.report_vlm_ffn(&plan.prepared);
+    }
+
     /// Rewrite a prepared plan's token-dependent contents in place; errors when the structure differs.
     pub fn update_plan(&self, plan: &RequestPlan, host: &HostPlan) -> Result<()> {
         self.blocks.update_inputs(&plan.prepared, &plan.rows, host)
@@ -78,6 +116,46 @@ impl MolmoAct2Model {
         let context = self.encode(rgb, plan)?;
         let trajectory = self.flow(noise_bf16, &context)?;
         self.publish(&trajectory, out)
+    }
+
+    pub fn supports_segmented_graph(&self, plan: &RequestPlan) -> bool {
+        self.cfg.text.layers == GRAPH_GROUPS * GRAPH_GROUP_LAYERS
+            && self.cfg.expert.layers == GRAPH_GROUPS * GRAPH_GROUP_LAYERS
+            && self.cfg.expert.flow_steps == 10
+            && plan.prepared.supports_segmented_graph()
+    }
+
+    pub fn embed_observation(&self, rgb: &CudaBuffer, plan: &RequestPlan) -> Result<Tensor> {
+        self.blocks.encode_prefix(rgb, &plan.prepared)
+    }
+
+    pub fn prefill_group(&self, input: &VlmState, plan: &RequestPlan, layers: Range<usize>) -> Result<VlmGroup> {
+        let (state, kv) = self.blocks.prefill_range(input.clone(), &plan.prepared, layers)?;
+        Ok(VlmGroup { state, kv })
+    }
+
+    pub fn expert_step_group(
+        &self, plan: &RequestPlan, source: &VlmGroup, first: usize,
+        previous: Option<&ExpertStep>, noise: &Tensor,
+    ) -> Result<(ExpertStep, ExpertContext)> {
+        let context = self.blocks.expert_context_range(&source.kv, &plan.rows)?;
+        let (trajectory, hidden, modulation) = match previous {
+            Some(previous) => (previous.trajectory.clone(), previous.hidden.clone(), previous.modulation.clone()),
+            None => {
+                let trajectory = self.blocks.expert_mask_noise(noise, &self.cache)?;
+                let hidden = self.blocks.expert_embed(&trajectory)?;
+                (trajectory, hidden, None)
+            }
+        };
+        let (hidden, modulation) = self.blocks.expert_velocity_range(hidden, modulation, first, 0, &self.cache, &context)?;
+        Ok((ExpertStep { trajectory, hidden, modulation }, context))
+    }
+
+    pub fn finish_flow(&self, terminal: &ExpertStep, context: &ExpertContext, out: &Tensor) -> Result<()> {
+        let velocity = self.blocks.expert_finish_velocity(&terminal.hidden, terminal.modulation.clone(), 0, &self.cache)?;
+        let trajectory = self.blocks.expert_update_trajectory(&terminal.trajectory, &velocity, &self.cache)?;
+        let trajectory = self.blocks.expert_flow_from(trajectory, 1, &self.cache, context)?;
+        self.publish(&trajectory, &mut out.clone())
     }
 
     /// The observation's context: VLM prefill then the expert's context adapter.
