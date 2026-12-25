@@ -17,7 +17,7 @@ fn tensor(d: &[usize], v: &[f32], dtype: DType, offset: usize) -> Tensor {
         .unwrap()
         .view(offset, bytes.len())
         .unwrap();
-    b.copy_from_host(&bytes).unwrap();
+    crate::transfers::copy_host_to_device(0, &bytes, b.ptr() as usize).unwrap();
     b.as_tensor(Shape::new(d.to_vec()), dtype).unwrap()
 }
 fn read(t: &Tensor) -> Vec<u16> {
@@ -162,7 +162,7 @@ fn rms_rope_matches_unfused_cpu_alias_and_retained_graph() {
                 .unwrap();
             CudaBuffer::from_tensor(dst)
                 .unwrap()
-                .copy_from_host(&bytes)
+                .copy_from_host_on(&bytes, ctx.stream())
                 .unwrap();
         }
         unfused(&ctx, &x, &w, &t, &expected);
@@ -177,7 +177,7 @@ fn rms_rope_matches_unfused_cpu_alias_and_retained_graph() {
             .collect();
         CudaBuffer::from_tensor(&x)
             .unwrap()
-            .copy_from_host(&bytes)
+            .copy_from_host_on(&bytes, ctx.stream())
             .unwrap();
         drop(x);
         drop(w);
@@ -256,6 +256,33 @@ fn rms_rope_packed_special_values_match_unfused_bits() {
     rms_norm_apply_precomputed(&ctx, &x, &w, &t, 1e-6, &x).unwrap();
     ctx.synchronize().unwrap();
     assert_eq!(read(&x), read(&expected));
+}
+
+#[test]
+fn staged_rms_rope_preserves_virtual_layout_without_device_work() {
+    use crate::ops::rope::staged_rms_rope_128;
+    use crate::ExecutionSession;
+
+    let _guard = crate::CUDA_TEST_LOCK.lock().unwrap();
+    let ctx = CudaContext::new(0).unwrap();
+    let input = tensor(&[2, 128], &[1.0; 256], DType::BF16, 0);
+    let weight = tensor(&[128], &[1.0; 128], DType::BF16, 0);
+    let cos = tensor(&[2, 128], &[1.0; 256], DType::BF16, 0);
+    let sin = tensor(&[2, 128], &[0.0; 256], DType::BF16, 0);
+    let mut session = ExecutionSession::with_virtual_capacity(4096).unwrap();
+    let output = session
+        .prepare_right_sized(ctx.device_id(), |session| {
+            session.prepare(|| {
+                let out = ctx.allocate_output(input.shape().clone(), DType::BF16)?;
+                // The native ABI rejects synthetic addresses. The measured traversal
+                // must still select this same fast path and record the output slice.
+                assert!(staged_rms_rope_128(&ctx, &input, &weight, &cos, &sin, 1e-6, &out)?);
+                Ok(out)
+            })
+        })
+        .unwrap();
+    ctx.synchronize().unwrap();
+    assert_eq!(read(&output), vec![bf16::ONE.to_bits(); 256]);
 }
 
 /// A session-arena activation passed to the fused RMSNorm+RoPE must not stay leased after the call during capture: preparation

@@ -54,6 +54,9 @@ For PI0.5 these are `model/`, `model_runner/`, `weights/`, `load.rs` and the
 existing policy. `ModelVariant` is private precision dispatch; `LoadedModel`
 remains the common loader result. `StepModulation` names computed per-step
 scale/shift/gate tensors. Use current source symbols for unmigrated families.
+For a native BF16 accelerator port, see the [MACA blocks](../../crates/apxinf-model/src/maca_pi05/model/blocks/bf16.rs)
+and [C550 full-checkpoint check](../../doc/maca-pi05.md#full-checkpoint-reference-on-c550).
+Compare eager, graph and repeat outputs with CPU FP32 on the same inputs.
 A single-implementation model does not need a variant enum, generic Blocks or
 additional wrapper just to match PI0.5. Keep model and weights independent of
 runner/capture types; keep concrete precision dispatch out of the runner.
@@ -158,7 +161,7 @@ cancellation, position restoration, cleanup and synchronous fallback through
    or modify another model-family directory for the new architecture. Defer
    shared extraction to a separate review after repeated maintained
    implementations prove the seam. Run
-   `scripts/check_model_family_boundaries.sh` before review.
+   `verification/checks/model_family_boundaries.sh` before review.
 7. Follow `doc/adding-a-new-model.md#registration-and-public-integration`.
    Use `LlmTrait` and `LoadedModel::text` for LLM/VLM, or `VlaRuntime` on the
    family runner and `LoadedModel::Vla` for VLA. Wire Rust registration; for

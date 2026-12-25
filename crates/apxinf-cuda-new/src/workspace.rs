@@ -300,6 +300,20 @@ fn merge_adjacent_free_blocks(free_blocks: &mut BTreeMap<usize, usize>) {
 #[derive(Clone, Default)]
 pub struct ProviderWorkspace {
     buffers: Rc<RefCell<HashMap<(usize, usize), CudaBuffer>>>,
+    geometric_growth: bool,
+}
+
+impl ProviderWorkspace {
+    fn capacity_for(&self, bytes: usize) -> Result<usize> {
+        // Serial switch branches keep the actual bound blocks alive. Geometric
+        // growth bounds the sum of those blocks across adjacent input lengths.
+        let rounded = round_up_to(bytes, PROVIDER_SCRATCH_GRANULARITY)?;
+        if self.geometric_growth {
+            Ok(rounded.checked_next_power_of_two().unwrap_or(rounded))
+        } else {
+            Ok(rounded)
+        }
+    }
 }
 
 // Type-erased caches retain typed lookup while supporting generation pruning.
@@ -327,6 +341,7 @@ impl<K: Eq + Hash + 'static, V: Any> ExecutionCache for TypedExecutionCache<K, V
 struct ExecutionSessionInner {
     workspace: Rc<GraphWorkspace>,
     scratch: ProviderWorkspace,
+    require_provider_scratch: bool,
     caches: RefCell<HashMap<TypeId, Box<dyn ExecutionCache>>>,
     generation: Cell<u64>,
     retire_stale_bindings: bool,
@@ -391,6 +406,14 @@ impl ExecutionSession {
         GraphWorkspace::new(capacity_bytes, device).map(Self::new)
     }
 
+    /// Create a session whose provider scratch is private to the session and
+    /// must be bound successfully. Use this for concurrently replayable children.
+    pub fn with_isolated_provider_scratch(capacity_bytes: usize, device: usize) -> Result<Self> {
+        let mut session = Self::with_capacity(capacity_bytes, device)?;
+        Rc::get_mut(&mut session.inner).expect("new session is unique").require_provider_scratch = true;
+        Ok(session)
+    }
+
     /// Like [`Self::new`], but preparation pins arena blocks for the length of
     /// its traversal exactly as capture does.
     ///
@@ -411,6 +434,15 @@ impl ExecutionSession {
         GraphWorkspace::new(capacity_bytes, device).map(Self::new_pinning_prepared_buffers)
     }
 
+    pub(crate) fn for_serial_switches(capacity_bytes: usize, device: usize) -> Result<Self> {
+        let workspace = GraphWorkspace::new(capacity_bytes, device)?;
+        let scratch = ProviderWorkspace {
+            geometric_growth: true,
+            ..ProviderWorkspace::default()
+        };
+        Ok(Self::build(workspace, true, scratch))
+    }
+
     pub fn with_provider_workspace(workspace: GraphWorkspace, scratch: ProviderWorkspace) -> Self {
         Self::build(workspace, false, scratch)
     }
@@ -424,6 +456,7 @@ impl ExecutionSession {
             inner: Rc::new(ExecutionSessionInner {
                 workspace: Rc::new(workspace),
                 scratch,
+                require_provider_scratch: false,
                 caches: RefCell::new(HashMap::new()),
                 generation: Cell::new(0),
                 retire_stale_bindings: false,
@@ -973,8 +1006,8 @@ pub(crate) fn output_buffer_tail_zeroed(
 /// Callers reach this after native prepare already allocated working private
 /// scratch, so sharing is an optimization rather than a requirement. If the
 /// shared block itself cannot be allocated for lack of device memory, this
-/// returns `None` and the execution keeps its private scratch instead of
-/// failing prepare; any other allocation error still propagates.
+/// returns `None` for serial sessions. An isolated session requires a scratch
+/// binding because some providers use stream-shared default allocations.
 pub(crate) fn provider_scratch(
     ctx: &crate::CudaContext,
     bytes: usize,
@@ -994,12 +1027,15 @@ pub(crate) fn provider_scratch(
             .get(&key)
             .is_some_and(|buffer| buffer.len() >= bytes)
         {
-            let capacity = round_up_to(bytes, PROVIDER_SCRATCH_GRANULARITY)?;
+            let capacity = inner.scratch.capacity_for(bytes)?;
             #[cfg(test)]
             let capacity = SCRATCH_ALLOC_OVERRIDE.with(Cell::get).unwrap_or(capacity);
             let Some(buffer) =
                 CudaBuffer::try_alloc(capacity, ctx.device_id()).map_err(Error::Cuda)?
             else {
+                if inner.require_provider_scratch {
+                    return Err(Error::Cuda(format!("cannot allocate {capacity} bytes of isolated provider scratch")));
+                }
                 return Ok(None);
             };
             scratch.insert(key, buffer);
@@ -1034,6 +1070,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn serial_switch_scratch_growth_bounds_pinned_capacity() {
+        let pool = ProviderWorkspace {
+            geometric_growth: true,
+            ..ProviderWorkspace::default()
+        };
+        let unit = PROVIDER_SCRATCH_GRANULARITY;
+        let (mut capacity, mut retained) = (0, 0);
+        for request in (1..=128 * unit).step_by(unit / 4) {
+            if capacity < request {
+                capacity = pool.capacity_for(request).unwrap();
+                retained += capacity;
+                assert!(retained < 2 * capacity);
+            }
+            assert!(capacity >= request);
+        }
+        assert_eq!(
+            ProviderWorkspace::default()
+                .capacity_for(2 * unit + 1)
+                .unwrap(),
+            3 * unit
+        );
+    }
+
+    #[test]
     fn provider_scratch_shares_serial_profiles_isolates_streams_and_keeps_old_blocks() {
         let ctx = crate::CudaContext::new(0).unwrap();
         let other = crate::CudaContext::new(0).unwrap();
@@ -1055,7 +1115,9 @@ mod tests {
             .prepare(|| Ok(provider_scratch(&other, 500)?.unwrap()))
             .unwrap();
         assert_ne!(small.ptr(), separate.ptr());
-        small.copy_from_host(&vec![42; small.len()]).unwrap();
+        small
+            .copy_from_host_on(&vec![42; small.len()], ctx.stream())
+            .unwrap();
         // Exceed the current block's granularity to force it to grow.
         let large = second
             .prepare(|| Ok(provider_scratch(&ctx, PROVIDER_SCRATCH_GRANULARITY + 1)?.unwrap()))
@@ -1070,6 +1132,7 @@ mod tests {
 
     #[test]
     fn measurement_does_not_create_native_resources_and_restores_phase() {
+        let stream = crate::CudaStream::new_on(0).unwrap();
         let session = ExecutionSession::with_virtual_capacity(1 << 20).unwrap();
         assert!(!is_measurement());
         let result: Result<()> = session.prepare(|| {
@@ -1079,7 +1142,7 @@ mod tests {
             assert!(CudaBuffer::try_alloc(32, 0).is_err());
             let buffer = session.workspace().allocate(32, 0)?;
             buffer.zero().unwrap();
-            buffer.copy_from_host(&[1; 32]).unwrap();
+            buffer.copy_from_host_on(&[1; 32], &stream).unwrap();
             assert!(buffer.copy_to_host(&mut [0; 32]).is_err());
             Err(Error::Other("intentional measurement failure".into()))
         });
@@ -1246,19 +1309,20 @@ mod tests {
 
     #[test]
     fn measurement_rejects_host_uploads_into_real_memory() {
+        let stream = crate::CudaStream::new_on(0).unwrap();
         let real = CudaBuffer::alloc(256, 0).unwrap();
         let session = ExecutionSession::with_virtual_capacity(4096).unwrap();
         session
             .prepare(|| {
                 let synthetic = session.workspace().allocate(256, 0)?;
-                synthetic.copy_from_host(&[1; 16]).unwrap();
-                assert!(real.copy_from_host(&[1; 16]).is_err());
+                synthetic.copy_from_host_on(&[1; 16], &stream).unwrap();
+                assert!(real.copy_from_host_on(&[1; 16], &stream).is_err());
                 // Device-side fills are skipped; the real traversal repeats them.
                 real.zero().unwrap();
                 Ok(())
             })
             .unwrap();
-        real.copy_from_host(&[1; 16]).unwrap();
+        real.copy_from_host_on(&[1; 16], &stream).unwrap();
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub(crate) const SPEC_VERSION: u32 = 6;
 
 pub(crate) const SEMANTIC_SPLIT_QKV_MROPE_CACHE: u32 = 6;
 pub(crate) const SEMANTIC_APPLY: u32 = 7;
+pub(crate) const SEMANTIC_SPLIT_QKV_ROPE_HEAD_MAJOR_CACHE: u32 = 8;
 
 pub(crate) const LAYOUT_PACKED_QKV: u32 = 0;
 pub(crate) const LAYOUT_SEPARATE_QKV: u32 = 1;
@@ -33,6 +34,8 @@ pub(crate) const CONVENTION_HALF_SPLIT: u32 = 1;
 pub(crate) const CONVENTION_HALF_SPLIT_AXIAL: u32 = 2;
 pub(crate) const CONVENTION_HALF_SPLIT_INTERLEAVED_AXES: u32 = 3;
 pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_ROUNDED_INPUT: u32 = 4;
+pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_STAGED_FP32: u32 = 5;
+pub(crate) const CONVENTION_HALF_SPLIT_AXIAL_FREQUENCIES: u32 = 6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -264,4 +267,13 @@ device_work_abi! {
         spec: *const RmsPrecomputedSpec,
         bindings: *const RmsPrecomputedBindings,
     ) -> i32;
+}
+
+use crate::ffi::raw::cuda_runtime as raw;
+
+device_work_abi! {
+    pub(crate) fn apxinf_norm_staged_rms_rope_128(
+        input: *const c_void, weight: *const c_void, cos: *const c_void, sin: *const c_void,
+        output: *mut c_void, rows: i32, eps: f32, stream: raw::cudaStream_t,
+    ) -> raw::cudaError_t;
 }
